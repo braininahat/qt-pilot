@@ -8,7 +8,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import (
     QEvent,
@@ -17,6 +17,7 @@ from PySide6.QtCore import (
     QPointF,
     QRectF,
     Qt,
+    QTimer,
 )
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtQuick import QQuickItem, QQuickWindow
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
 from qt_pilot import locate
+from qt_pilot.deferred import Deferred
 from qt_pilot.locate import (
     AmbiguousError,
     BlockedError,
@@ -79,6 +81,7 @@ class Probe(QObject):
         # (ref, display_cls, text, scene_rect, visible_rect) of the last snapshot
         self._ref_info: list[tuple[str, str, str | None, QRectF, QRectF]] = []
         self.__window: QQuickWindow | None = None
+        self._pending_counter: Callable[[], int] = lambda: 0
 
     # ------------------------------------------------------------------
     # Window access — lazy, self-healing on C++ object invalidation
@@ -851,17 +854,9 @@ class Probe(QObject):
     # Wait
     # ------------------------------------------------------------------
 
-    def _pump(self, seconds: float) -> None:
-        deadline = time.monotonic() + seconds
-        while True:
-            QApplication.processEvents()
-            if time.monotonic() >= deadline:
-                return
-            time.sleep(0.01)
-
     def wait(self, ref: str | None = None, ms: int | None = None,
              timeout: int = DEFAULT_WAIT_TIMEOUT_MS, text: str | None = None,
-             gone: bool = False, contains: bool = False) -> dict:
+             gone: bool = False, contains: bool = False) -> dict | Deferred:
         """Wait for a duration, an element, or visible text.
 
         * ``ms``: fixed wait.
@@ -871,6 +866,14 @@ class Probe(QObject):
           waiting for it to appear fails immediately.
         * ``text``: until a visible item has that text (``gone``: until none
           has). Exact match unless ``contains``.
+
+        Nothing here blocks the GUI thread: the condition is checked once
+        now, and if it does not hold yet a QTimer re-checks it while the
+        app's event loop runs normally; the result is a Deferred the server
+        answers when it settles. A check costs a walk of the visible tree,
+        so checks are spaced at least ``WAIT_POLL_MS`` and at least three
+        times the last check's duration apart (the probe uses at most a
+        quarter of the GUI thread however big the tree is).
         """
         given = [p for p in (ref, ms, text) if p is not None]
         if len(given) != 1:
@@ -878,40 +881,81 @@ class Probe(QObject):
         if ms is not None:
             if gone:
                 raise ValueError("gone does not apply to a fixed wait")
-            self._pump(ms / 1000.0)
-            return {"ok": True, "elapsed_ms": ms}
+            if ms < 0:
+                raise ValueError(f"ms must be >= 0, got {ms}")
+            return self._fixed_wait(int(ms))
+        if timeout < 0:
+            raise ValueError(f"timeout must be >= 0, got {timeout}")
+
+        if ref is not None:
+            what = ref
+        elif contains:
+            what = f'text containing "{text}"'
+        else:
+            what = f'text "{text}"'
+        state = "to disappear" if gone else "to appear"
+
+        def check() -> tuple[bool, dict, str]:
+            if ref is not None:
+                done, seen = self._wait_ref_tick(ref, gone)
+                return done, {}, seen
+            matches = self._text_matches(text, contains).matches  # type: ignore[arg-type]
+            done = (not matches) if gone else bool(matches)
+            seen = (f"{len(matches)} visible match(es): "
+                    + "; ".join(f'[{m.desc.cls}] "{m.text}"' for m in matches[:5])
+                    if matches else "no visible match")
+            return done, {"matches": 0 if gone else len(matches)}, seen
 
         start = time.monotonic()
         deadline = start + timeout / 1000.0
-        last_seen = ""
-        while True:
-            QApplication.processEvents()
-            if ref is not None:
-                done, last_seen = self._wait_ref_tick(ref, gone)
-            else:
-                matches = self._text_matches(text, contains).matches  # type: ignore[arg-type]
-                done = (not matches) if gone else bool(matches)
-                last_seen = (f"{len(matches)} visible match(es): "
-                             + "; ".join(f'[{m.desc.cls}] "{m.text}"' for m in matches[:5])
-                             if matches else "no visible match")
+
+        def timed_out(seen: str) -> TimeoutError:
+            return TimeoutError(f"Timed out after {timeout}ms waiting for {what} {state} "
+                                f"(last seen: {seen})")
+
+        done, extra, seen = check()  # a stale ref raises here: fails at once
+        if done:
+            return {"ok": True, "elapsed_ms": 0, **extra}
+        if time.monotonic() >= deadline:
+            raise timed_out(seen)
+
+        deferred = Deferred(f"wait for {what} {state}")
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def tick() -> None:
+            began = time.monotonic()
+            try:
+                done, extra, seen = check()
+            except Exception as exc:  # noqa: BLE001 - becomes the RPC error
+                deferred.reject(exc)
+                return
+            now = time.monotonic()
             if done:
-                elapsed = int((time.monotonic() - start) * 1000)
-                result: dict[str, Any] = {"ok": True, "elapsed_ms": elapsed}
-                if text is not None:
-                    result["matches"] = 0 if gone else len(matches)
-                return result
-            if time.monotonic() >= deadline:
-                if ref is not None:
-                    what = ref
-                elif contains:
-                    what = f'text containing "{text}"'
-                else:
-                    what = f'text "{text}"'
-                state = "to disappear" if gone else "to appear"
-                raise TimeoutError(
-                    f"Timed out after {timeout}ms waiting for {what} {state} "
-                    f"(last seen: {last_seen})")
-            time.sleep(WAIT_POLL_MS / 1000.0)
+                deferred.resolve({"ok": True, "elapsed_ms": int((now - start) * 1000), **extra})
+                return
+            if now >= deadline:
+                deferred.reject(timed_out(seen))
+                return
+            spacing = max(WAIT_POLL_MS, int(3000 * (now - began)))
+            timer.start(max(1, min(spacing, int((deadline - now) * 1000) + 1)))
+
+        timer.timeout.connect(tick)
+        deferred.add_cleanup(timer.stop)
+        deferred.add_cleanup(timer.deleteLater)
+        timer.start(WAIT_POLL_MS)
+        return deferred
+
+    def _fixed_wait(self, ms: int) -> Deferred:
+        deferred = Deferred(f"wait {ms}ms")
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setTimerType(Qt.TimerType.PreciseTimer)  # never early
+        timer.timeout.connect(lambda: deferred.resolve({"ok": True, "elapsed_ms": ms}))
+        deferred.add_cleanup(timer.stop)
+        deferred.add_cleanup(timer.deleteLater)
+        timer.start(ms)
+        return deferred
 
     def _wait_ref_tick(self, ref: str, gone: bool) -> tuple[bool, str]:
         try:
@@ -937,7 +981,12 @@ class Probe(QObject):
             "root_class": window.metaObject().className(),
             "current_page": window.property("currentPage") or None,
             "visible": window.isVisible(),
+            "pending_requests": self._pending_counter(),
         }
+
+    def set_pending_counter(self, counter: Callable[[], int]) -> None:
+        """The server reports how many deferred requests (waits) are open."""
+        self._pending_counter = counter
 
 
 # ------------------------------------------------------------------

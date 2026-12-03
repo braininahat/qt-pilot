@@ -57,7 +57,9 @@ qt-pilot embeds a lightweight probe (QObject + QTcpServer) into your running PyS
 
 The CLI (`qt-pilot`) is a separate process that talks to the probe over TCP on
 `127.0.0.1` using JSON-RPC 2.0. The probe runs on the GUI thread, so every
-request sees a consistent UI.
+request sees a consistent UI. Requests are handled one at a time (one that
+arrives while another is scrolling a target into view is queued, never
+nested); `wait` never blocks the GUI thread (see Waiting).
 
 ## Commands
 
@@ -206,6 +208,15 @@ qt-pilot wait 500                                  # fixed 500 ms
 5000); the CLI allows that long on top of the RPC `--timeout`. Waiting for a
 stale `@eN` to appear fails at once — it can never come back (a hidden item
 that is shown again needs a new snapshot, see above).
+
+A wait does not block the app: the probe checks the condition from a timer
+while the app's event loop keeps running (rendering, timers, queued signals),
+and answers when it holds or times out. A check walks the visible tree, so
+checks are at least 50 ms apart and at least three times the last check's cost
+apart — the probe never takes more than about a quarter of the GUI thread, even
+during a long wait in a live session. Other requests are answered meanwhile.
+If the client goes away (Ctrl-C, its own timeout), the wait is cancelled;
+`status` shows `pending_requests`.
 
 Lists that recycle delegates (`reuseItems: true`, `TableView`) keep pooled
 delegates alive but culled (not drawn, no input) at their old positions; Qt

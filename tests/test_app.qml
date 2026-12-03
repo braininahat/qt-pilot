@@ -129,6 +129,35 @@ ApplicationWindow {
         return patientList.contentY
     }
 
+    // GUI-thread responsiveness probe: a 5 ms timer that records the
+    // largest gap between its ticks while `measuring`.
+    property bool measuring: false
+    property int ticks: 0
+    property int maxGap: 0
+    property double lastTick: 0
+    function startMeasuring() {
+        ticks = 0
+        maxGap = 0
+        lastTick = Date.now()
+        measuring = true
+        return true
+    }
+    function stopMeasuring() {
+        measuring = false
+        return maxGap
+    }
+    Timer {
+        interval: 5
+        repeat: true
+        running: window.measuring
+        onTriggered: {
+            var now = Date.now()
+            window.maxGap = Math.max(window.maxGap, now - window.lastTick)
+            window.lastTick = now
+            window.ticks++
+        }
+    }
+
     // Busy-loops the GUI thread; the CLI's --timeout tests use it.
     function blockFor(ms) {
         var t0 = Date.now()

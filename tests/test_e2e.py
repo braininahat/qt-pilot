@@ -7,12 +7,16 @@ older probe fails on the behaviour under test.
 
 from __future__ import annotations
 
+import json
 import re
+import socket
+import subprocess
+import sys
 import time
 
 import pytest
 
-from conftest import App, raw_rpc
+from conftest import App, _env, raw_rpc
 
 REF_LINE = re.compile(r'(@e\d+) \[([\w.]+)\] "([^"]*)"(.*)$')
 
@@ -640,6 +644,52 @@ class TestWait:
         assert appear.returncode == 1
         assert "was destroyed" in appear.stderr
         assert time.monotonic() - start < 4  # fails at once, not at the timeout
+
+    def test_waiting_does_not_block_the_gui_thread(self, app: App):
+        app.eval("startMeasuring()")
+        proc = app.cli("wait", "--text", "Never Shown", "--timeout", "1s")
+        max_gap = app.eval("stopMeasuring()")
+        ticks = app.eval("ticks")
+        assert proc.returncode == 1 and "Timed out after 1000ms" in proc.stderr
+        # A 5 ms timer keeps ticking while the probe polls; sleeping on the
+        # GUI thread between polls (the old loop) left gaps of >= 50 ms.
+        assert max_gap < 40, (max_gap, ticks)
+        app.eval("startMeasuring()")
+        fixed = app.cli("wait", "500")
+        max_gap = app.eval("stopMeasuring()")
+        assert fixed.stdout.strip() == "ok (500ms)"
+        assert max_gap < 40, max_gap
+
+    def test_other_requests_are_answered_during_a_wait(self, app: App):
+        waiting = subprocess.Popen(
+            [sys.executable, "-m", "qt_pilot.cli", "--port", str(app.port),
+             "wait", "--text", "Loaded!", "--timeout", "5s"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", env=_env())
+        try:
+            time.sleep(0.3)
+            start = time.monotonic()
+            assert app.eval("1 + 1") == 2
+            assert time.monotonic() - start < 1.0
+            assert app.cli("click", "--text", "Load Later").returncode == 0
+            out, err = waiting.communicate(timeout=10)
+        finally:
+            if waiting.poll() is None:
+                waiting.kill()
+        assert waiting.returncode == 0, err
+        assert '1 visible match(es) for "Loaded!"' in out
+
+    def test_abandoned_wait_is_cancelled(self, app: App):
+        with socket.create_connection(("127.0.0.1", app.port), timeout=5) as sock:
+            req = {"jsonrpc": "2.0", "method": "wait", "id": 1,
+                   "params": {"text": "Never Shown", "timeout": 30000}}
+            sock.sendall(json.dumps(req).encode() + b"\n")
+            time.sleep(0.2)
+            assert app.rpc("status")["result"]["pending_requests"] == 1
+        deadline = time.monotonic() + 3
+        while app.rpc("status")["result"]["pending_requests"] != 0:
+            assert time.monotonic() < deadline, "the abandoned wait is still pending"
+            time.sleep(0.05)
 
     def test_legacy_wait_forms_still_work(self, app: App):
         assert app.cli("wait", "100").stdout.strip() == "ok (100ms)"
