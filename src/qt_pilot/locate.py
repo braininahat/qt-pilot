@@ -9,7 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterator
 
-from PySide6.QtCore import QMetaObject, QPointF, QRectF, Qt
+from PySide6.QtCore import QMetaObject, QObject, QPointF, QRectF, Qt
+from PySide6.QtQml import QQmlEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtWidgets import QApplication
 from shiboken6 import getCppPointer, isValid
@@ -254,6 +255,43 @@ def describe(item: QQuickItem) -> Desc:
     if text is not None and len(text) > DISPLAY_LABEL_MAX:
         text = text[:DISPLAY_LABEL_MAX - 3] + "..."
     return Desc(cls=cls, text=text, label=label, kind=kind)
+
+
+def delegate_index(item: QQuickItem) -> int | None:
+    """Model row of the view / Repeater delegate ``item`` belongs to, or None.
+
+    Read as the name ``index`` seen from the item's QML context: the
+    delegate context's ``index``, or a delegate root's required ``index``
+    property. Views that reuse delegates (``reuseItems``, TableView) change
+    it when they hand the same object to another row. (Outside delegates it
+    is whatever ``index`` the enclosing QML scope defines, if anything —
+    constant, so harmless. ``QQmlContext.contextObject()`` would tell the two
+    apart but is not used: under PySide it can destroy QML objects.)
+    """
+    ctx = QQmlEngine.contextForObject(item)
+    if ctx is None:
+        return None
+    value = ctx.contextProperty("index")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def view_attachments(item: QQuickItem) -> list[QObject]:
+    """ListView/GridView attached objects of the delegates ``item`` is in.
+
+    Their ``pooled`` signal says the view recycled the delegate: it is
+    culled (still "visible", but skipped by input and rendering) and will be
+    handed to another row. Only delegate roots — children of a view's
+    content item — are searched, so this stays cheap in long lists.
+    """
+    out: list[QObject] = []
+    node: QQuickItem | None = item
+    while node is not None:
+        parent = node.parentItem()
+        view = parent.parentItem() if parent is not None else None
+        if view is not None and view.inherits("QQuickItemView"):
+            out.extend(c for c in node.children() if c.inherits("QQuickItemViewAttached"))
+        node = parent
+    return out
 
 
 def describe_flickable(flick: QQuickItem) -> str:

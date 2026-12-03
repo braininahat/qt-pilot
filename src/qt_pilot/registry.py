@@ -1,16 +1,18 @@
 """Ref registry: maps string refs (@e1, @e2, ...) to the items they were issued for.
 
-A ref is an immutable binding of ``(item identity, class, label)``. Refs are
-never reused or renumbered: a later snapshot hands the same ref back for the
-same unchanged item, gives a *new* ref to an item whose label changed, and
-gives new refs to new items. A ref string therefore always means exactly the
-element that was on screen when it was issued, and the probe can tell when
-that element is gone (destroyed, hidden, relabelled) instead of silently
-acting on whatever now sits at its old number or position.
+A ref is an immutable binding of ``(item identity, class, label, delegate
+row)``. Refs are never reused or renumbered: a later snapshot hands the same
+ref back for the same unchanged item, gives a *new* ref to an item whose label
+or delegate row changed or that went away in between, and gives new refs to
+new items. A ref string therefore always means exactly the element that was
+on screen when it was issued, and the probe can tell when that element is
+gone (destroyed, hidden, recycled, relabelled) instead of silently acting on
+whatever now sits at its old number or position.
 
 This module is Qt-free so it can be unit-tested without a running app: the
 probe supplies the identity key (the C++ object address) and reports
-destruction via :meth:`RefRegistry.mark_destroyed`.
+destruction via :meth:`RefRegistry.mark_destroyed` and hiding/recycling via
+:meth:`RefRegistry.mark_gone`.
 """
 
 from __future__ import annotations
@@ -28,7 +30,12 @@ class RefEntry:
     cls: str
     label: str | None  # identity label at issue time (see probe.describe)
     generation: int  # snapshot generation that issued this ref
+    index: int | None = None  # model row of its view/Repeater delegate at issue time
     destroyed: bool = False
+    # Why the item stopped standing for this ref after it was issued (hidden,
+    # recycled by its view). Sticky: the item may come back, but possibly
+    # standing for something else, so the ref never becomes valid again.
+    gone: str | None = None
     superseded_by: str | None = None  # newer ref for the same item
 
     def describe(self) -> str:
@@ -57,18 +64,21 @@ class RefRegistry:
         self._generation += 1
         return self._generation
 
-    def register(self, obj: object, key: int, cls: str, label: str | None) -> str:
-        """Return the ref bound to ``(key, cls, label)``, issuing one if needed.
+    def register(self, obj: object, key: int, cls: str, label: str | None,
+                 index: int | None = None) -> str:
+        """Return the ref bound to ``(key, cls, label, index)``, issuing one if needed.
 
-        An item already registered under the same class and label keeps its
-        ref. If its label (or class) changed, the old ref is left pointing at
-        the old binding — it will fail as stale — and a new ref is issued.
+        An item already registered under the same class, label and delegate
+        row keeps its ref. If any of those changed, or the item went away
+        since (see :meth:`mark_gone`), the old ref is left pointing at the old
+        binding — it will fail as stale — and a new ref is issued.
         """
         current = self._current_by_key.get(key)
         if current is not None:
             entry = self._entries[current]
-            if (not entry.destroyed and entry.obj is obj
-                    and entry.cls == cls and entry.label == label):
+            if (not entry.destroyed and entry.gone is None and entry.obj is obj
+                    and entry.cls == cls and entry.label == label
+                    and entry.index == index):
                 return current
         self._counter += 1
         ref = f"@e{self._counter}"
@@ -76,7 +86,7 @@ class RefRegistry:
             self._entries[current].superseded_by = ref
         self._entries[ref] = RefEntry(
             ref=ref, obj=obj, key=key, cls=cls, label=label,
-            generation=self._generation,
+            generation=self._generation, index=index,
         )
         self._current_by_key[key] = ref
         self._refs_by_key.setdefault(key, []).append(ref)
@@ -104,6 +114,22 @@ class RefRegistry:
         self._current_by_key.pop(key, None)
         self._watched.discard(key)
         return len(refs)
+
+    def mark_gone(self, key: int, reason: str) -> int:
+        """Record that the item behind ``key`` stopped standing for its refs.
+
+        Every live ref of the item that is not already marked gets
+        ``reason`` (the first reason is kept). The item itself stays known:
+        the next snapshot that sees it shown issues it a new ref. Returns the
+        number of refs marked.
+        """
+        marked = 0
+        for ref in self._refs_by_key.get(key, []):
+            entry = self._entries[ref]
+            if not entry.destroyed and entry.gone is None:
+                entry.gone = reason
+                marked += 1
+        return marked
 
     def resolve(self, ref: str) -> RefEntry | None:
         """Return the entry a ref was issued for, or None if never issued."""

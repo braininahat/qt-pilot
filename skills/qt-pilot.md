@@ -146,7 +146,7 @@ qt-pilot get-context window.currentPage
 ```bash
 qt-pilot wait --text "Recording saved" --timeout 30s   # until the text is visible
 qt-pilot wait --text "Processing..." --gone --timeout 120s
-qt-pilot wait @e12 --gone          # until that element is destroyed/hidden/relabelled
+qt-pilot wait @e12 --gone          # until that ref is stale (destroyed/hidden/relabelled/recycled)
 qt-pilot wait @e1                  # until the element is visible
 qt-pilot wait 2000                 # wait 2 seconds
 ```
@@ -173,16 +173,16 @@ Exit code 3 means the probe did not answer in time — the app may still carry t
 
 ## Ref Lifecycle
 
-Refs (`@e1`, `@e2`) are **bound to the element and its label at the time of the snapshot that issued them**:
+Refs (`@e1`, `@e2`) are **bound to the element, its label and (in a list/repeater delegate) its model row at the time of the snapshot that issued them**:
 
-- They are never renumbered or reused. Re-snapshotting keeps the ref of an unchanged element; new elements, and elements whose label changed, get new numbers.
-- Using a ref whose element was destroyed, hidden (e.g. its page was replaced), or relabelled (e.g. "Start Recording" became "Stop Recording") fails:
+- They are never renumbered or reused. Re-snapshotting keeps the ref of an unchanged element; new elements, and elements whose label or row changed or that were hidden in between, get new numbers.
+- Using a ref whose element was destroyed, relabelled (e.g. "Start Recording" became "Stop Recording"), moved to another list row (recycled delegate, rows removed above it), or **hidden at any point since the snapshot — even if it is shown again now** (e.g. its page was switched away and back) fails:
 
   ```
-  Error: stale ref @e11 [Button] "Keep Recording" (from snapshot 4): the item is no longer visible — take a new snapshot
+  Error: stale ref @e11 [Button] "Keep Recording" (from snapshot 4): the item was hidden after that snapshot (it is not visible now) — take a new snapshot
   ```
 
-  qt-pilot never clicks whatever now sits at the old position. **Take a new snapshot** (or use `--text`).
+  qt-pilot never clicks whatever now sits at the old position. **Take a new snapshot** (or use `--text`). `wait @eN` on such a ref fails at once: it can never come back.
 - Typing into a field does not make its ref stale (a field's label is its placeholder).
 - A card whose label includes live-updating text (a timer, "3 s ago") goes stale as soon as that text changes — click it with `--text` on a stable part of its text instead.
 - `@objectName` refs (anything but `@eN`) are looked up by objectName each time and never go stale.

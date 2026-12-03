@@ -41,6 +41,27 @@ ApplicationWindow {
     property int underTipClicks: 0
     property int hideOnScrollClicks: 0
     property int underneathClicks: 0
+    property int lastOpened: -1
+    property string removed: ""
+
+    ListModel { id: rowModel }
+
+    function scrollReuse(i) {
+        reuseList.positionViewAtIndex(i, ListView.Beginning)
+        return reuseList.contentY
+    }
+
+    function removeFirstRow() {
+        rowModel.remove(0)
+        return true
+    }
+
+    function rowsLeft() {
+        var names = []
+        for (var i = 0; i < rowModel.count; i++)
+            names.push(rowModel.get(i).name)
+        return names.join(",")
+    }
 
     function navigateTo(page) {
         currentPage = page
@@ -59,6 +80,13 @@ ApplicationWindow {
         hideOnScrollClicks = 0
         underneathClicks = 0
         tipPopup.close()
+        lastOpened = -1
+        rowModel.clear()
+        rowModel.append({"name": "A"})
+        rowModel.append({"name": "B"})
+        rowModel.append({"name": "C"})
+        removed = ""
+        reuseList.positionViewAtBeginning()
         hideOnScroll.contentY = 0
         hideOnScrollButton.visible = true
         settingsScroll.contentItem.contentY = 0
@@ -531,6 +559,39 @@ ApplicationWindow {
                         }
                     }
                     Item { width: 1; height: 2000 }
+                }
+            }
+
+            // Recycles delegates: every row's button is labelled "Open".
+            ListView {
+                id: reuseList
+                objectName: "reuseList"
+                width: 340
+                height: 80
+                clip: true
+                reuseItems: true
+                cacheBuffer: 0
+                model: 50
+                delegate: Row {
+                    height: 40
+                    spacing: 8
+                    Text { text: "Row " + index; width: 80 }
+                    Button {
+                        text: "Open"
+                        onClicked: window.lastOpened = index
+                    }
+                }
+            }
+
+            // Removing the first row shifts the others' index.
+            Column {
+                spacing: 4
+                Repeater {
+                    model: rowModel
+                    delegate: Button {
+                        text: "Remove " + name
+                        onClicked: window.removed = name
+                    }
                 }
             }
         }

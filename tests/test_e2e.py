@@ -233,9 +233,10 @@ class TestReceiver:
         assert app.eval("hideOnScrollClicks") == 0
 
     def test_label_click_names_the_item_that_received_it(self, app: App):
+        grace = ref_for(snapshot(app, "-i"), "Grace Hopper", cls="MouseArea")
         proc = app.cli("click", "--text", "Grace Hopper")
         assert proc.returncode == 0, proc.stderr
-        assert re.search(r'clicked \[Text\] "Grace Hopper" .* -> received by @e\d+ '
+        assert re.search(rf'clicked \[Text\] "Grace Hopper" .* -> received by {grace} '
                          r'\[MouseArea\] "Grace Hopper"', proc.stdout), proc.stdout
         assert app.eval("lastPatient") == "Grace Hopper"
 
@@ -276,10 +277,63 @@ class TestStaleRefs:
         second = app.cli("click", keep)
         assert second.returncode == 1, second.stdout
         assert f'stale ref {keep} [Button] "Keep Recording"' in second.stderr
-        assert "no longer visible" in second.stderr
+        assert "the item was hidden after that snapshot (it is not visible now)" in second.stderr
         assert "take a new snapshot" in second.stderr
         assert app.eval("discardClicks") == 0
         assert app.eval("keepClicks") == 1
+
+    def test_hidden_then_reshown_ref_stays_stale(self, app: App):
+        keep = ref_for(snapshot(app, "-i"), "Keep Recording")
+        assert app.cli("click", keep).returncode == 0      # hides its page
+        app.eval("recordPage = 0")                          # shows it again
+        proc = app.cli("click", keep)
+        assert proc.returncode == 1, proc.stdout
+        assert "the item was hidden after that snapshot (it is back" in proc.stderr
+        assert app.eval("keepClicks") == 1
+        start = time.monotonic()
+        wait = app.cli("wait", keep, "--timeout", "5s")
+        assert wait.returncode == 1 and "stale ref" in wait.stderr
+        assert time.monotonic() - start < 4   # at once: it can never come back
+        # A new snapshot gives the same button a new ref, which works.
+        fresh = ref_for(snapshot(app, "-i"), "Keep Recording")
+        assert fresh != keep
+        assert app.cli("click", fresh).returncode == 0
+        assert app.eval("keepClicks") == 2
+
+    def test_recycled_delegate_ref_is_stale(self, app: App):
+        # A ListView with reuseItems: scrolling away and back hands row 1's
+        # delegate (an "Open" button, the same label in every row) to
+        # another row. Its old ref must not click that row.
+        app.eval("fixture = 1")
+        tree = snapshot(app)
+        lines = tree.splitlines()
+        row1 = next(i for i, l in enumerate(lines) if '[Text] "Row 1"' in l)
+        m = REF_LINE.search(next(l for l in lines[row1:] if REF_LINE.search(l)))
+        assert m and m.group(3) == "Open", tree
+        open1 = m.group(1)
+        app.eval("scrollReuse(40)")
+        app.eval("scrollReuse(10)")
+        proc = app.cli("click", open1)
+        assert proc.returncode == 1, proc.stdout
+        assert "its view recycled the item (delegate reuse pool)" in proc.stderr, proc.stderr
+        assert app.eval("lastOpened") == -1
+        # A new snapshot gives the row that is there now a ref that works.
+        lines = snapshot(app).splitlines()
+        row10 = next(i for i, l in enumerate(lines) if '[Text] "Row 10"' in l)
+        m = REF_LINE.search(next(l for l in lines[row10:] if REF_LINE.search(l)))
+        assert m and m.group(3) == "Open" and m.group(1) != open1
+        assert app.cli("click", m.group(1)).returncode == 0
+        assert app.eval("lastOpened") == 10
+
+    def test_shifted_delegate_row_makes_its_ref_stale(self, app: App):
+        app.eval("fixture = 1")
+        tree = snapshot(app, "-i")
+        remove_b = ref_for(tree, "Remove B")
+        app.eval("removeFirstRow()")   # row "B" moves from index 1 to index 0
+        proc = app.cli("click", remove_b)
+        assert proc.returncode == 1, proc.stdout
+        assert "its list row is now 0 (was 1)" in proc.stderr
+        assert app.eval("rowsLeft()") == "B,C"
 
     def test_ref_whose_label_changed_is_stale(self, app: App):
         toggle = ref_for(snapshot(app, "-i"), "Start Recording")

@@ -93,15 +93,20 @@ not visible, ambiguous text, timeout of a `wait`, ...), `2` cannot connect,
 ### Refs are bound to what you saw
 
 `snapshot` gives interactive elements refs (`@e1`, `@e2`, ...). A ref is bound
-to the item **and its label** at the time it was issued:
+to the item, **its label**, and — for an item inside a `ListView` / `GridView` /
+`TableView` / `Repeater` delegate — **its model row**, at the time it was issued:
 
 - Refs are never renumbered or reused. Taking another snapshot keeps the ref of
   an unchanged item, and gives new refs to new items and to items whose label
-  changed.
-- Acting on a ref whose item was destroyed, is no longer visible, or whose
-  label changed fails with `stale ref @eN [...] "..." (from snapshot K): ... —
-  take a new snapshot`. It never acts on whatever now occupies that number or
-  that position.
+  or row changed or that were hidden in between.
+- Acting on a ref fails with `stale ref @eN [...] "..." (from snapshot K): ... —
+  take a new snapshot` when its item was destroyed, its label or delegate row
+  changed (a view that recycles delegates — `reuseItems: true`, `TableView` —
+  hands the same object to another row; removing a row above shifts the
+  rows below), or it was **hidden or recycled at any time since** that
+  snapshot. That last rule is sticky: a ref whose page was switched away and
+  back stays stale, because what is shown there now may stand for something
+  else. It never acts on whatever now occupies that number or that position.
 - A text field's label is its placeholder, so `fill` does not invalidate its
   ref. Combo/spin boxes have no label (their text is a value).
 - `@name` (anything other than `@eN`) looks up a visible item by `objectName`
@@ -193,13 +198,21 @@ parts, then `...`. Password fields show their bullets, never their text.
 ```bash
 qt-pilot wait --text "Saved" --timeout 10s        # until visible
 qt-pilot wait --text "Saving..." --gone            # until no longer visible
-qt-pilot wait @e12 --gone                          # until destroyed/hidden/relabelled
+qt-pilot wait @e12 --gone                          # until stale (destroyed/hidden/relabelled/recycled)
 qt-pilot wait 500                                  # fixed 500 ms
 ```
 
 `wait --timeout` is the wait itself (bare numbers are milliseconds, default
 5000); the CLI allows that long on top of the RPC `--timeout`. Waiting for a
-stale `@eN` to appear fails at once — it can never come back.
+stale `@eN` to appear fails at once — it can never come back (a hidden item
+that is shown again needs a new snapshot, see above).
+
+Lists that recycle delegates (`reuseItems: true`, `TableView`) keep pooled
+delegates alive but culled (not drawn, no input) at their old positions; Qt
+offers no way to tell them from live ones, so they can show up as `[offscreen]`
+snapshot items and text matches. Acting on one scrolls its old position into
+view, where the view puts a live delegate; a ref fails if that hands the
+object to another row.
 
 ## JSON-RPC
 

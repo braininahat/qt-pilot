@@ -102,6 +102,29 @@ class TestRefRegistry:
         assert reg.issued() == 1
         assert reg.live() == 1
 
+    def test_gone_is_sticky_and_the_next_registration_gets_a_new_ref(self):
+        reg = RefRegistry()
+        obj = object()
+        old = reg.register(obj, 1, "Button", "Keep")
+        assert reg.mark_gone(1, "the item was hidden") == 1
+        assert reg.resolve(old).gone == "the item was hidden"
+        assert reg.mark_gone(1, "again") == 0          # the first reason is kept
+        assert reg.resolve(old).gone == "the item was hidden"
+        new = reg.register(obj, 1, "Button", "Keep")   # shown again, re-snapshotted
+        assert new != old
+        assert reg.resolve(new).gone is None
+        assert reg.resolve(old).gone == "the item was hidden"
+
+    def test_delegate_row_is_part_of_the_binding(self):
+        reg = RefRegistry()
+        obj = object()
+        row1 = reg.register(obj, 1, "Button", "Open", index=1)
+        assert reg.register(obj, 1, "Button", "Open", index=1) == row1
+        row40 = reg.register(obj, 1, "Button", "Open", index=40)
+        assert row40 != row1
+        assert reg.resolve(row1).index == 1
+        assert reg.resolve(row40).index == 40
+
     def test_describe(self):
         reg = RefRegistry()
         ref = reg.register(object(), 1, "Button", "OK")

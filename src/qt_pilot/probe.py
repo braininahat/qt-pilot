@@ -36,7 +36,7 @@ from qt_pilot.locate import (
     StaleRefError,
     TargetError,
 )
-from qt_pilot.registry import RefRegistry
+from qt_pilot.registry import RefEntry, RefRegistry
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +52,8 @@ class Target:
     item: QQuickItem
     desc: Desc
     ref: str | None               # the @ref it is known by, if any
-    match: dict | None = None     # {"index", "of", "folded"} for text targets
+    match: dict | None = None     # {"index", "of", "folded", "undrawn"} for text targets
+    entry: RefEntry | None = None  # the registry binding, when asked for by @eN
 
     def summary(self) -> dict:
         out: dict[str, Any] = {"ref": self.ref, "cls": self.desc.cls,
@@ -160,10 +161,22 @@ class Probe(QObject):
 
     def _register(self, item: QQuickItem, desc: Desc) -> str:
         key = locate.item_key(item)
-        ref = self._registry.register(item, key, desc.cls, desc.label)
+        ref = self._registry.register(item, key, desc.cls, desc.label,
+                                      locate.delegate_index(item))
         if self._registry.watch(key):
             item.destroyed.connect(lambda *_a, k=key: self._registry.mark_destroyed(k))
+            item.visibleChanged.connect(
+                lambda k=key, it=item: self._on_visible_changed(k, it))
+            for attached in locate.view_attachments(item):
+                attached.pooled.connect(lambda k=key: self._registry.mark_gone(
+                    k, "its view recycled the item (delegate reuse pool)"))
         return ref
+
+    def _on_visible_changed(self, key: int, item: QQuickItem) -> None:
+        # Emitted for effective visibility, i.e. also when an ancestor (a
+        # page, a StackLayout slot) is hidden.
+        if isValid(item) and not item.isVisible():
+            self._registry.mark_gone(key, "the item was hidden")
 
     def _walk_item(self, item: QQuickItem, depth: int, interactive_only: bool,
                    lines: list[str], clip: QRectF, errors: list[str]) -> None:
@@ -280,12 +293,54 @@ class Probe(QObject):
     # Target resolution — @eN refs, @objectName, visible text
     # ------------------------------------------------------------------
 
+    def _entry_problems(self, entry: RefEntry, require_shown: bool = True,
+                        ) -> tuple[QQuickItem | None, Desc | None, list[str]]:
+        """What no longer holds for a ref's binding, as reasons.
+
+        Returns the item (None if destroyed), its description now, and the
+        reasons the ref is stale — empty if it still means what it meant.
+        The first reason is "destroyed" or the sticky ``gone`` mark (hidden or
+        recycled since the snapshot, even if back now), then any current
+        mismatch: not shown (when ``require_shown``), label, delegate row.
+        """
+        obj = entry.obj
+        if entry.destroyed or obj is None or not isValid(obj):
+            return None, None, ["the item was destroyed"]
+        item: QQuickItem = obj  # type: ignore[assignment]
+        shown = locate.is_shown(item)
+        reasons: list[str] = []
+        if entry.gone is not None:
+            now = ("it is back, but may stand for something else now" if shown
+                   else "it is not visible now")
+            reasons.append(f"{entry.gone} after that snapshot ({now})")
+        elif require_shown and not shown:
+            reasons.append("the item is no longer visible")
+        desc = locate.describe(item)
+        if desc.cls != entry.cls or desc.label != entry.label:
+            now = f'"{desc.label}"' if desc.label else "(no label)"
+            reasons.append(f"its label is now {now}")
+        index = locate.delegate_index(item)
+        if index != entry.index:
+            reasons.append(f"its list row is now {index} (was {entry.index}): the view "
+                           f"reused or shifted the delegate")
+        return item, desc, reasons
+
+    def _check_entry(self, entry: RefEntry, require_shown: bool = True,
+                     ) -> tuple[QQuickItem, Desc]:
+        item, desc, reasons = self._entry_problems(entry, require_shown)
+        if reasons:
+            raise StaleRefError(
+                f"stale ref {entry.describe()} (from snapshot {entry.generation}): "
+                f"{'; '.join(reasons)} — take a new snapshot")
+        return item, desc  # type: ignore[return-value]
+
     def _resolve_ref(self, ref: str, require_shown: bool = True) -> Target:
         """Resolve a ref to its item, refusing stale refs.
 
-        ``@eN`` refs come from snapshots and are bound to the item *and* its
-        label at the time: if the item was destroyed, is no longer visible
-        (when ``require_shown``), or its label changed, this raises
+        ``@eN`` refs come from snapshots and are bound to the item, its
+        label and its delegate row at the time: if the item was destroyed,
+        was hidden or recycled by its view since (even if it is back now),
+        is not visible, or its label or row changed, this raises
         StaleRefError instead of acting on whatever is there now. Anything
         else (``@signInButton``) is looked up by objectName among visible
         items.
@@ -294,23 +349,8 @@ class Probe(QObject):
             raise ValueError(f"Ref must start with '@', got {ref!r}")
         entry = self._registry.resolve(ref)
         if entry is not None:
-            origin = f"{entry.describe()} (from snapshot {entry.generation})"
-            obj = entry.obj
-            if entry.destroyed or obj is None or not isValid(obj):
-                raise StaleRefError(
-                    f"stale ref {origin}: the item was destroyed — take a new snapshot")
-            item: QQuickItem = obj  # type: ignore[assignment]
-            if require_shown and not locate.is_shown(item):
-                raise StaleRefError(
-                    f"stale ref {origin}: the item is no longer visible — "
-                    f"take a new snapshot")
-            desc = locate.describe(item)
-            if desc.cls != entry.cls or desc.label != entry.label:
-                now = f'"{desc.label}"' if desc.label else "(no label)"
-                raise StaleRefError(
-                    f"stale ref {origin}: its label is now {now} — "
-                    f"take a new snapshot")
-            return Target(item=item, desc=desc, ref=ref)
+            item, desc = self._check_entry(entry, require_shown)
+            return Target(item=item, desc=desc, ref=ref, entry=entry)
 
         name = ref[1:]
         if not name:
@@ -359,8 +399,10 @@ class Probe(QObject):
         if ref is None:
             return None
         entry = self._registry.resolve(ref)
-        if entry is None or entry.label != desc.label or entry.cls != desc.cls:
-            return None  # issued for an earlier label: not this element any more
+        if entry is None or entry.obj is not item:
+            return None
+        if self._entry_problems(entry)[2]:
+            return None  # issued for what the item was earlier: not this element now
         return ref
 
     def _text_matches(self, text: str, contains: bool) -> locate.TextSearch:
@@ -452,6 +494,12 @@ class Probe(QObject):
         """
         item = target.item
         what = target.describe()
+        if target.entry is not None:
+            reasons = self._entry_problems(target.entry)[2]
+            if reasons:
+                raise StaleRefError(f"{what} went stale {when}: {'; '.join(reasons)}. "
+                                    f"Nothing was done; take a new snapshot")
+            return
         if not isValid(item):
             raise StaleRefError(f"{what} was destroyed {when}. Nothing was done; "
                                 f"take a new snapshot")
@@ -800,9 +848,9 @@ class Probe(QObject):
 
         * ``ms``: fixed wait.
         * ``ref``: until the ref resolves to a visible item (``gone``: until
-          it no longer does — destroyed, hidden or relabelled). A stale
-          ``@eN`` ref can never come back, so waiting for it to appear fails
-          immediately.
+          it no longer does — destroyed, hidden, recycled or relabelled). A
+          stale ``@eN`` ref can never come back (hiding is sticky), so
+          waiting for it to appear fails immediately.
         * ``text``: until a visible item has that text (``gone``: until none
           has). Exact match unless ``contains``.
         """
