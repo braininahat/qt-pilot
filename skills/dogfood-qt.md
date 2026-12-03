@@ -15,10 +15,19 @@ The app must be running with `QT_PILOT=1`. If not running, start it:
 QT_PILOT=1 uv run <app-command> &
 ```
 
-Then poll until the probe answers (exit code 2 = not listening yet):
+```powershell
+# Windows PowerShell
+$env:QT_PILOT = "1"; Start-Process -NoNewWindow uv -ArgumentList "run", "<app-command>"
+```
+
+Then retry `qt-pilot status` until the probe answers. While nothing is listening it fails **at once** with exit code 2 (`cannot connect`) — `--timeout` bounds a request to a running probe, it does not wait for the app to start — so a single `status` call right after launching proves nothing. Poll for up to a minute; the last line is the verdict:
 
 ```bash
-qt-pilot --timeout 30 status
+for i in $(seq 60); do qt-pilot status >/dev/null 2>&1 && break; sleep 1; done; qt-pilot status
+```
+
+```powershell
+foreach ($i in 1..60) { qt-pilot status *> $null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 1 }; qt-pilot status
 ```
 
 ## Workflow

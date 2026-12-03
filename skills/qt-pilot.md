@@ -15,6 +15,8 @@ The target app must have qt-pilot installed and the probe enabled:
 QT_PILOT=1 uv run my-app
 ```
 
+Right after launching, `qt-pilot status` fails at once (exit 2, `cannot connect`) until the probe is listening — `--timeout` does not wait for the app to start. Retry it once a second until it succeeds (loops for bash and PowerShell are in the dogfood-qt skill).
+
 ## Core Workflow
 
 **This is an interactive tool, not a scripting framework.** Each command is a separate Bash tool call. You read the output, think about what to do next, then run the next command.
