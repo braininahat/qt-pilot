@@ -3,11 +3,13 @@
 CLI automation for PySide6/QML apps — like Playwright, but for Qt Quick.
 
 ```
-qt-pilot snapshot -i          # list interactive elements with @refs
-qt-pilot screenshot --annotate  # annotated screenshot
-qt-pilot click @e1            # click element
-qt-pilot fill @e1 "hello"    # type into field
-qt-pilot eval "doSomething()" # run QML/JS expression
+qt-pilot snapshot -i                 # list interactive elements with @refs
+qt-pilot screenshot --annotate       # annotated screenshot
+qt-pilot click @e1                   # click element (scrolls it into view first)
+qt-pilot click --text "Save"         # click by visible text
+qt-pilot fill @e1 "hello"            # type into field
+qt-pilot wait --text "Saved" --timeout 10s
+qt-pilot eval "doSomething()"        # run QML/JS expression
 ```
 
 ## Quick Start
@@ -41,7 +43,7 @@ qt-pilot status                    # check connection
 qt-pilot snapshot -i               # interactive elements
 qt-pilot screenshot --annotate     # annotated screenshot
 qt-pilot click @e1                 # click
-qt-pilot fill @e2 "hello world"   # type into field
+qt-pilot fill @e2 "hello world"    # type into field
 ```
 
 ## How It Works
@@ -50,32 +52,155 @@ qt-pilot embeds a lightweight probe (QObject + QTcpServer) into your running PyS
 
 - Walks the QQuickItem visual tree to discover elements
 - Captures screenshots via `QQuickWindow.grabWindow()`
-- Injects mouse/keyboard events via `QApplication.sendEvent()`
+- Injects mouse/keyboard events via `QTest` / `QApplication.sendEvent()`
 - Evaluates QML/JavaScript expressions in the root context
 
-The CLI (`qt-pilot`) is a separate process that talks to the probe over localhost TCP using JSON-RPC 2.0.
+The CLI (`qt-pilot`) is a separate process that talks to the probe over TCP on
+`127.0.0.1` using JSON-RPC 2.0. The probe runs on the GUI thread, so every
+request sees a consistent UI.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
 | `snapshot [-i]` | QML element tree with @refs (`-i` = interactive only) |
-| `screenshot [path] [--annotate]` | Capture window as PNG |
-| `click @eN` | Click element center |
-| `fill @eN "text"` | Clear + type text |
-| `type @eN "text"` | Type without clearing |
-| `press Key` | Press key (e.g., `Enter`, `Tab`, `Ctrl+A`) |
-| `scroll direction [amount]` | Scroll window |
+| `screenshot [path] [--annotate]` | Capture window as PNG (default: `<tempdir>/qt-pilot/`) |
+| `click @ref` / `click --text T [--nth N] [--contains]` / `click X Y` | Click an element (scrolled into view first) or window coordinates |
+| `scroll-to @ref` / `scroll-to --text T` | Scroll an element into view without clicking |
+| `fill @ref "text"` | Clear + type text, then verify the field holds it |
+| `type @ref "text"` | Type without clearing |
+| `press Key [--ref @ref]` | Press key (e.g., `Enter`, `Tab`, `Ctrl+A`) |
+| `scroll direction [amount]` | Wheel-scroll at the window centre |
 | `eval "expression"` | Evaluate QML/JS on root object |
-| `get @eN prop` | Read property from element |
+| `get @ref prop` | Read property from element |
 | `get-context Path.prop` | Read context property (service) |
-| `wait @eN \| ms` | Wait for element or duration |
+| `wait @ref \| ms \| --text T [--gone] [--timeout D]` | Wait for an element, visible text (or its disappearance), or a duration |
 | `status` | Connection and window info |
+
+Global options (before the subcommand; `--timeout` may also follow any subcommand except `wait`):
+
+| Option | Env | Default | Meaning |
+|--------|-----|---------|---------|
+| `--port N` | `QT_PILOT_PORT` | 9718 | probe port |
+| `--timeout D` | `QT_PILOT_TIMEOUT` | 10s | how long to wait for the probe to answer; `D` is seconds, or `500ms` / `2s` |
+
+Exit codes: `0` ok, `1` the probe refused or failed the request (stale ref,
+not visible, ambiguous text, timeout of a `wait`, ...), `2` cannot connect,
+`3` the probe did not answer within `--timeout`.
+
+## Targeting
+
+### Refs are bound to what you saw
+
+`snapshot` gives interactive elements refs (`@e1`, `@e2`, ...). A ref is bound
+to the item **and its label** at the time it was issued:
+
+- Refs are never renumbered or reused. Taking another snapshot keeps the ref of
+  an unchanged item, and gives new refs to new items and to items whose label
+  changed.
+- Acting on a ref whose item was destroyed, is no longer visible, or whose
+  label changed fails with `stale ref @eN [...] "..." (from snapshot K): ... —
+  take a new snapshot`. It never acts on whatever now occupies that number or
+  that position.
+- A text field's label is its placeholder, so `fill` does not invalidate its
+  ref. Combo/spin boxes have no label (their text is a value).
+- `@name` (anything other than `@eN`) looks up a visible item by `objectName`
+  each time.
+
+Every action prints what it acted on:
+
+```
+clicked @e11 [ThemedButton] "Keep Recording" at (1280,731)
+clicked @e75 [Button] "Skip" at (704,1100) after scrolling ScrollView "feedback" y 0->974
+```
+
+### Scrolled, clipped and off-window items
+
+Before `click` / `fill` / `type` / `scroll-to`, the target is scrolled into view:
+every `Flickable` / `ListView` / `ScrollView` ancestor is scrolled (clamped to its
+content) until the item lies inside the window and inside every clipping
+ancestor. The click lands in the centre of the visible part. If the item cannot
+be made visible (outside the window with nothing to scroll, clipped by a
+non-scrolling `clip: true` parent), the command fails and nothing is clicked.
+Coordinates outside the window are refused too. Snapshot lines mark such items
+`[offscreen]` (no visible part) or `[clipped]` (partly visible).
+
+A click is also refused when the target is disabled, or sits behind an open
+modal popup (it would land on the popup).
+
+### Click by text
+
+`click --text "Keep Recording"` clicks the visible item whose own text
+(`text`, `placeholderText`, `title`, ...) is exactly that string. Visible means
+not hidden and non-zero size — items scrolled out of view count and are
+scrolled in. With 0 or more than 1 match the command fails and lists the
+candidates in reading order (top-to-bottom, left-to-right); `--nth N` (1-based)
+picks one, `--contains` switches to a case-insensitive substring match.
+Non-clickable items such as a `Label` inside a list delegate match too — the
+click goes to whatever handles clicks at that spot.
+
+The same text often appears at several nesting levels (a `Button` and the
+label inside it). Such nested duplicates count once: a non-clickable match
+inside another match, or one that contains a clickable match, is folded into
+it.
+
+### What `snapshot -i` lists
+
+Controls (anything derived from `AbstractButton` — `Button`, `ItemDelegate`,
+`CheckBox`, `MenuItem`, ... — text inputs, combo/spin boxes, sliders, scroll
+bars, and classes ending in those names), plus any item that accepts clicks
+through a `MouseArea` (left button accepted) or an enabled `TapHandler`. Items
+without text of their own are labelled by their descendants' text joined with
+`" | "` (a `MouseArea` that fills its parent uses the parent's text); at most 8
+parts, then `...`. Password fields show their bullets, never their text.
+
+### Waiting
+
+```bash
+qt-pilot wait --text "Saved" --timeout 10s        # until visible
+qt-pilot wait --text "Saving..." --gone            # until no longer visible
+qt-pilot wait @e12 --gone                          # until destroyed/hidden/relabelled
+qt-pilot wait 500                                  # fixed 500 ms
+```
+
+`wait --timeout` is the wait itself (bare numbers are milliseconds, default
+5000); the CLI allows that long on top of the RPC `--timeout`. Waiting for a
+stale `@eN` to appear fails at once — it can never come back.
+
+## JSON-RPC
+
+One request per line on `127.0.0.1:<port>`:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "click", "params": {"text": "Skip"}}
+```
+
+Methods: `snapshot`, `screenshot`, `click` (`ref` | `text` [+ `nth`, `contains`]),
+`click_coord` (`x`, `y`), `scroll_to` (like `click`), `fill`, `type_text`,
+`press`, `scroll`, `eval`, `get`, `get_context`, `wait` (`ref` | `ms` | `text`
+[+ `gone`, `contains`, `timeout` in ms]), `status`. Action results describe the
+target: `{"ok": true, "ref", "cls", "label", "x", "y", "visible_rect",
+"clipped", "scrolled": [{"flickable", "axis", "from", "to"}], "match"}`.
+Errors carry `{"code": -32000, "message", "data": {"kind"}}` where `kind` is
+one of `stale_ref`, `not_visible`, `blocked`, `disabled`, `no_match`,
+`ambiguous`, `target`, or a Python exception name. Unparseable lines get a
+`-32700` parse error.
 
 ## Requirements
 
 - **Host app**: PySide6 >= 6.6 (Qt Quick)
 - **CLI**: Python >= 3.10 (stdlib only, no extra dependencies)
+- Linux, Windows and macOS; nothing is POSIX-only.
+
+## Development
+
+```bash
+uv sync --extra dev
+uv run python -m pytest tests -q
+```
+
+The end-to-end tests start `tests/run_test_app.py` (`tests/test_app.qml`) on
+Qt's `offscreen` platform and drive it through the real CLI.
 
 ## License
 

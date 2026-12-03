@@ -13,7 +13,12 @@ The app must be running with `QT_PILOT=1`. If not running, start it:
 
 ```bash
 QT_PILOT=1 uv run <app-command> &
-sleep 15
+```
+
+Then poll until the probe answers (exit code 2 = not listening yet):
+
+```bash
+qt-pilot --timeout 30 status
 ```
 
 ## Workflow
@@ -59,8 +64,14 @@ qt-pilot screenshot ./dogfood/page-name.png  # visual record
 
 **Test an interaction:**
 ```bash
-qt-pilot click @e3             # perform action
+qt-pilot click @e3             # perform action — check the "clicked ..." line names what you meant
 qt-pilot snapshot -i           # observe result
+```
+
+**Wait for async results instead of sleeping:**
+```bash
+qt-pilot wait --text "Saved" --timeout 10s
+qt-pilot wait --text "Loading..." --gone --timeout 30s
 ```
 
 ### 3. Document Issues
@@ -85,9 +96,13 @@ Summarize: total issues, breakdown by severity, most critical items.
 ## Tips
 
 - **One command per tool call** — read the result before deciding the next action
-- **Snapshot after every navigation** — refs change when the page changes
+- **Snapshot after every navigation** — refs to elements that were hidden, destroyed or relabelled fail as `stale ref`; new elements get new refs
+- **Use `click --text "Label"`** for elements with a unique label, and for list rows/cards (they get refs too in `snapshot -i`, as `[MouseArea]` / `[ItemDelegate]` / TapHandler items)
+- **Off-screen elements** (`[offscreen]` in snapshots) are scrolled into view by `click`/`scroll-to`; if qt-pilot says it `cannot make ... visible`, that element is unreachable at this window size — a layout bug worth reporting
+- **An error means nothing was done** — exit code 1 (stale ref, not visible, disabled, behind a modal, ambiguous text); never assume the action happened
 - **Use annotated screenshots** for visual bugs
 - **Use `eval` for setup** — `qt-pilot eval "Auth.login('admin','pass')"` to quickly reach authenticated pages
 - **Check disabled states** — `qt-pilot get @eN enabled`
-- **Duplicate refs** — StackView can show two copies; use the one with `[focused]`
+- **Duplicate refs** — StackView can show two copies during a transition; use the one with `[focused]`, or wait and re-snapshot
+- **Slow pages** — `qt-pilot --timeout 30 snapshot` (or `QT_PILOT_TIMEOUT=30`) when the app takes longer than 10 s to answer
 - **Aim for 5-10 well-documented issues** — quality over quantity

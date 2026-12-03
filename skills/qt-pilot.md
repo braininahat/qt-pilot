@@ -1,6 +1,6 @@
 ---
 name: qt-pilot
-description: CLI automation for PySide6/QML desktop apps. Use when interacting with, testing, or dogfooding a running Qt Quick application. Provides snapshot, screenshot, click, fill, and eval commands — like agent-browser but for desktop Qt apps.
+description: CLI automation for PySide6/QML desktop apps. Use when interacting with, testing, or dogfooding a running Qt Quick application. Provides snapshot, screenshot, click (by ref or visible text), fill, wait and eval commands — like agent-browser but for desktop Qt apps.
 ---
 
 # Qt Desktop App Automation with qt-pilot
@@ -22,12 +22,14 @@ QT_PILOT=1 uv run my-app
 ```
 1. Snapshot    →  see what's on screen, get @refs
 2. Think       →  decide what to interact with
-3. Act         →  click, fill, type, eval
+3. Act         →  click, fill, type, eval — read the "clicked ..." line
 4. Re-snapshot →  observe the result
 5. Repeat
 ```
 
 **Never chain multiple qt-pilot commands in one Bash call.** Each command should be its own tool call so you can read the result before deciding the next action.
+
+**Read what every action prints.** `click`, `fill`, `type`, `press --ref` and `scroll-to` print the element they acted on, e.g. `clicked @e11 [ThemedButton] "Keep Recording" at (1280,731)`. If that is not the element you meant, stop and re-snapshot. A non-zero exit code means nothing was done.
 
 ### Example: Login flow
 
@@ -41,6 +43,7 @@ Output: `@e1 [TextField] "Username" ... @e2 [TextField] "Password" ... @e3 [Butt
 # Step 2: Fill username
 qt-pilot fill @e1 "admin"
 ```
+Output: `filled @e1 [TextField] "Username" at (280,109) (field content verified)`
 
 ```bash
 # Step 3: Fill password
@@ -48,15 +51,16 @@ qt-pilot fill @e2 "password"
 ```
 
 ```bash
-# Step 4: Click sign in
-qt-pilot click @e3
+# Step 4: Click sign in (by ref, or by its text)
+qt-pilot click --text "Sign In"
 ```
+Output: `clicked @e3 [Button] "Sign In" (text match 1 of 1) at (280,205)`
 
 ```bash
 # Step 5: See what happened
 qt-pilot snapshot -i
 ```
-Output: `[page: dashboard] @e1 [Button] "Start Session" ...` — login worked.
+Output: `[page: dashboard] @e7 [Button] "Start Session" ...` — login worked.
 
 ## Commands
 
@@ -72,30 +76,48 @@ Output format:
 [page: dashboard] [window: 1280x800]
 @e1 [Button] "Start Session" (1098,107 150x44)
 @e2 [Button] "View All" (1144,421 80x46)
+@e9 [MouseArea] "Jane Doe | Last session 3 days ago" (40,300 600x72)
+@e12 [Button] "Skip" (704,2044 120x44) [offscreen]
   [Text] "Welcome back, admin" (30,90)
 ```
+
+- `-i` lists controls (buttons, `ItemDelegate`s, checkboxes, text fields, combo boxes, sliders, ...) **and** anything clickable through a `MouseArea` or `TapHandler` — e.g. list/card delegates. Items without their own text are labelled by the text inside them (`" | "`-joined, at most 8 parts then `...`).
+- `[offscreen]` = no part visible right now (scrolled away, clipped, or outside the window); `[clipped]` = partly visible. You can still click them: qt-pilot scrolls them into view first (see below).
+- `[disabled]`, `[checked]`, `[focused]` flag state. Password fields show bullets.
 
 ### Screenshot
 
 ```bash
-qt-pilot screenshot                     # save to temp file, print path
+qt-pilot screenshot                     # save to <tempdir>/qt-pilot/, print path
 qt-pilot screenshot ./shot.png          # save to specified path
 qt-pilot screenshot --annotate          # with numbered badges on elements
 ```
 
-Use screenshots when you need visual context (layout verification, checking colors, reading non-interactive text). Use snapshot for element discovery and interaction.
+Use screenshots when you need visual context (layout verification, checking colors, reading non-interactive text). Use snapshot for element discovery and interaction. The annotated legend marks elements with no visible part as `(offscreen: no badge drawn)`.
 
 ### Interaction
 
 ```bash
-qt-pilot click @e1                # click element center
-qt-pilot fill @e1 "hello"        # clear field + type text
-qt-pilot type @e1 "hello"        # type without clearing (append)
-qt-pilot press Enter              # press key
-qt-pilot press Tab                # tab to next field
-qt-pilot press Ctrl+A             # key with modifier
-qt-pilot scroll down 300          # scroll window
+qt-pilot click @e1                      # click element (scrolled into view first)
+qt-pilot click --text "Keep Recording"  # click the visible item with exactly this text
+qt-pilot click --text "Delete" --nth 2  # second match in reading order
+qt-pilot click --text "jane" --contains # case-insensitive substring
+qt-pilot click 640 360                  # window coordinates (last resort)
+qt-pilot scroll-to @e12                 # scroll into view without clicking
+qt-pilot fill @e1 "hello"               # clear field + type text, verified
+qt-pilot type @e1 "hello"               # type without clearing (append)
+qt-pilot press Enter                    # press key
+qt-pilot press Tab                      # tab to next field
+qt-pilot press Ctrl+A                   # key with modifier
+qt-pilot scroll down 300                # wheel-scroll at the window centre
 ```
+
+What `click` guarantees:
+
+- **Scrolled into view.** Every `ListView` / `ScrollView` / `Flickable` around the target is scrolled until the target is inside the window and not clipped; the output says what was scrolled (`after scrolling ScrollView "form" y 0->974`). The click lands in the centre of the visible part.
+- **Refused, not faked.** If the target cannot be made visible (outside the window with nothing to scroll, or clipped by a non-scrolling parent), is disabled, or is behind an open modal popup, the command exits 1 and nothing is clicked. Coordinates outside the window are refused too.
+
+**Click by text** (`--text`) matches an item's own text exactly (stripped). It reaches non-interactive labels too — e.g. a `Label` in a patient list whose row has a `MouseArea`; the click goes to whatever handles clicks there. 0 matches → error with near misses; several → error listing `--nth 1 ... --nth N` with positions and refs. Prefer `--text` when the label is unique: it does not depend on a ref being fresh. A Button and the label inside it count as one match.
 
 ### QML Expression Evaluation
 
@@ -105,6 +127,8 @@ For app-specific actions that don't map to UI elements:
 qt-pilot eval "navigateTo('patients')"
 qt-pilot eval "Auth.login('admin', 'password')"
 ```
+
+Prints the value (`undefined` for no value).
 
 ### Property Access
 
@@ -118,9 +142,14 @@ qt-pilot get-context window.currentPage
 ### Wait
 
 ```bash
-qt-pilot wait @e1                 # wait for element to appear
-qt-pilot wait 2000                # wait 2 seconds
+qt-pilot wait --text "Recording saved" --timeout 30s   # until the text is visible
+qt-pilot wait --text "Processing..." --gone --timeout 120s
+qt-pilot wait @e12 --gone          # until that element is destroyed/hidden/relabelled
+qt-pilot wait @e1                  # until the element is visible
+qt-pilot wait 2000                 # wait 2 seconds
 ```
+
+`wait --timeout` is how long to wait: `30s`, `500ms`, or a bare number of **milliseconds** (default 5000). On timeout it exits 1 and says what it last saw. `--contains` works with `--text`.
 
 ### Status
 
@@ -128,13 +157,35 @@ qt-pilot wait 2000                # wait 2 seconds
 qt-pilot status                   # connection check + window info
 ```
 
+### Timeouts
+
+The CLI waits 10 s for the probe to answer. A slow app (heavy page load, long `eval`) needs more:
+
+```bash
+qt-pilot --timeout 30 snapshot     # seconds; '500ms' / '30s' also accepted
+qt-pilot snapshot --timeout 30     # same, after the subcommand (not for `wait`)
+QT_PILOT_TIMEOUT=30 qt-pilot snapshot
+```
+
+Exit code 3 means the probe did not answer in time — the app may still carry the request out, so snapshot before retrying an action.
+
 ## Ref Lifecycle
 
-Refs (`@e1`, `@e2`) are invalidated when the QML tree changes. **Always re-snapshot after:**
+Refs (`@e1`, `@e2`) are **bound to the element and its label at the time of the snapshot that issued them**:
 
-- Clicking a button that navigates
-- Opening/closing dialogs
-- Any action that changes the visible UI
+- They are never renumbered or reused. Re-snapshotting keeps the ref of an unchanged element; new elements, and elements whose label changed, get new numbers.
+- Using a ref whose element was destroyed, hidden (e.g. its page was replaced), or relabelled (e.g. "Start Recording" became "Stop Recording") fails:
+
+  ```
+  Error: stale ref @e11 [Button] "Keep Recording" (from snapshot 4): the item is no longer visible — take a new snapshot
+  ```
+
+  qt-pilot never clicks whatever now sits at the old position. **Take a new snapshot** (or use `--text`).
+- Typing into a field does not make its ref stale (a field's label is its placeholder).
+- A card whose label includes live-updating text (a timer, "3 s ago") goes stale as soon as that text changes — click it with `--text` on a stable part of its text instead.
+- `@objectName` refs (anything but `@eN`) are looked up by objectName each time and never go stale.
+
+**Re-snapshot after** navigation, dialogs opening/closing, or any action that changes the visible UI.
 
 ## Port Configuration
 
@@ -143,11 +194,26 @@ QT_PILOT_PORT=9999 QT_PILOT=1 uv run my-app   # app side
 qt-pilot --port 9999 status                      # CLI side
 ```
 
+## Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | done |
+| 1 | the probe refused or failed the request — nothing was done (stale ref, not visible, disabled, blocked by a modal, ambiguous/no text match, `wait` timed out, `fill` did not take) |
+| 2 | cannot connect (app not running with `QT_PILOT=1`, wrong port) |
+| 3 | no answer within `--timeout` |
+
 ## Troubleshooting
 
 | Issue | Solution |
 |-------|----------|
 | "cannot connect to probe" | App not running with `QT_PILOT=1` |
-| Refs not found | Re-snapshot — refs expire on tree changes |
-| Click does nothing | Check `qt-pilot get @eN enabled` |
-| Duplicate refs | StackView artifact — use the refs with `[focused]` |
+| `stale ref ...` | The UI changed since that snapshot — re-snapshot, or use `--text` |
+| "Ref @eN not found ... never issued" | Typo, or a ref from another app run — re-snapshot |
+| `cannot make ... visible` | The element is outside the window / clipped and nothing can scroll it in — resize the window or reach it another way |
+| `is behind the modal ...` | Close the dialog first (its buttons are clickable) |
+| `is disabled` | The app disabled it — check what it is waiting for |
+| `N visible items with text exactly ...` | Add `--nth N` from the listed candidates |
+| `no visible item with text ...` | Check the near misses listed; long lists only create rows near the viewport — `scroll` the list, then retry |
+| `did not answer ... within 10s` | Raise `--timeout` / `QT_PILOT_TIMEOUT` |
+| Duplicate refs | StackView transition artifact — use the refs with `[focused]`, or wait and re-snapshot |
