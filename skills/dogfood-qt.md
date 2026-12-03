@@ -98,7 +98,7 @@ Summarize: total issues, breakdown by severity, most critical items.
 - **One command per tool call** — read the result before deciding the next action
 - **Snapshot after every navigation** — refs to elements that were hidden, destroyed or relabelled fail as `stale ref`; new elements get new refs
 - **Use `click --text "Label"`** for elements with a unique label, and for list rows/cards (they get refs too in `snapshot -i`, as `[MouseArea]` / `[ItemDelegate]` / TapHandler items)
-- **Off-screen elements** (`[offscreen]` in snapshots) are scrolled into view by `click`/`scroll-to`; if qt-pilot says it `cannot make ... visible`, that element is unreachable at this window size — a layout bug worth reporting
+- **Off-screen elements** (`[offscreen]` in snapshots) are scrolled into view by `click`/`scroll-to`, through any number of nested scrollers; if qt-pilot says it `cannot make ... visible`, the message names what clipped it and what was scrolled — take a screenshot to confirm the element really cannot be reached before reporting it as a layout bug
 - **An error means nothing was done** — exit code 1 (stale ref, not visible, disabled, behind a modal, ambiguous text); never assume the action happened
 - **Use annotated screenshots** for visual bugs
 - **Use `eval` for setup** — `qt-pilot eval "Auth.login('admin','pass')"` to quickly reach authenticated pages

@@ -45,7 +45,6 @@ LABEL_SEPARATOR = " | "
 LABEL_MORE = "..."     # appended as a last part when a label was capped
 LABEL_MAX_PARTS = 8    # descendant texts used for a composite label
 DISPLAY_LABEL_MAX = 80
-SCROLL_PASSES = 3  # nested flickables converge in <= 2 passes in practice
 
 
 # ----------------------------------------------------------------------------
@@ -364,44 +363,82 @@ class ScrollRecord:
                 "from": round(self.start, 1) + 0.0, "to": round(self.end, 1) + 0.0}
 
 
+def _scroll_into(flick: QQuickItem, rect: QRectF, view: QRectF,
+                 records: dict[tuple[int, str], ScrollRecord]) -> bool:
+    """Scroll ``flick`` so ``rect`` (in its coordinates) lies inside ``view``.
+
+    Content offsets are clamped to the flickable's real extent, so this
+    never over-scrolls. Returns whether anything moved.
+    """
+    moved = False
+    for axis in ("y", "x"):
+        if axis == "y":
+            shift = _needed_shift(rect.top(), rect.bottom(), view.top(), view.bottom())
+            prop = "contentY"
+        else:
+            shift = _needed_shift(rect.left(), rect.right(), view.left(), view.right())
+            prop = "contentX"
+        if abs(shift) < 0.5:
+            continue
+        lo, hi = _bounds(flick, axis)
+        start = float(flick.property(prop))
+        end = min(max(start + shift, lo), hi)
+        if abs(end - start) < 0.5:
+            continue
+        flick.setProperty(prop, end)
+        moved = True
+        key = (item_key(flick), axis)
+        if key in records:
+            records[key].end = end
+        else:
+            records[key] = ScrollRecord(describe_flickable(flick), axis, start, end)
+    return moved
+
+
+def _reveal_pass(item: QQuickItem, records: dict[tuple[int, str], ScrollRecord]) -> bool:
+    """One innermost-to-outermost pass over ``item``'s ancestors.
+
+    The target starts as the item's rect. Each scrollable ancestor is
+    scrolled so the target lies in its on-screen viewport — or, when that
+    flickable is itself entirely off screen (a list below the page's fold),
+    in its own full viewport, leaving it to the outer scrollers to bring the
+    flickable in. Each clipping ancestor then cuts the target down to the
+    part it can show, so outer scrollers aim at where the item will actually
+    be visible, not at its position far outside an inner list's bounds.
+    Returns whether anything moved.
+    """
+    moved = False
+    node, rect = item, QRectF(0, 0, item.width(), item.height())
+    for anc in ancestors(item):
+        r = node.mapRectToItem(anc, rect)
+        if anc.inherits("QQuickFlickable"):
+            view = _viewport_in(anc)
+            if view.isEmpty():
+                view = QRectF(0, 0, anc.width(), anc.height())
+            if _scroll_into(anc, r, view, records):
+                moved = True
+                r = node.mapRectToItem(anc, rect)  # the content moved under it
+        if clips_children(anc):
+            r = r.intersected(QRectF(0, 0, anc.width(), anc.height()))
+            if r.isEmpty():
+                return moved  # nothing of it can show through this ancestor
+        node, rect = anc, r
+    return moved
+
+
 def ensure_visible(item: QQuickItem) -> list[ScrollRecord]:
     """Scroll every Flickable/ListView/ScrollView ancestor so ``item`` shows.
 
-    Works innermost to outermost, then repeats (nested scrollers can need a
-    second pass). Content offsets are clamped to each flickable's real
-    extent, so this never over-scrolls. Returns what was scrolled; the caller
+    Each pass works innermost to outermost (see ``_reveal_pass``), so any
+    nesting depth is handled in one pass; passes repeat until nothing moves
+    (a view can lay out or resize while scrolling), at most once per
+    scrollable ancestor plus one. Returns what was scrolled; the caller
     re-reads the item's visible rect to decide whether it worked.
     """
     records: dict[tuple[int, str], ScrollRecord] = {}
-    for _ in range(SCROLL_PASSES):
-        moved = False
-        for flick in [a for a in ancestors(item) if a.inherits("QQuickFlickable")]:
-            view = _viewport_in(flick)
-            if view.isEmpty():
-                continue  # an outer scroller has to bring this one in first
-            rect = item.mapRectToItem(flick, QRectF(0, 0, item.width(), item.height()))
-            for axis in ("y", "x"):
-                if axis == "y":
-                    shift = _needed_shift(rect.top(), rect.bottom(), view.top(), view.bottom())
-                    prop = "contentY"
-                else:
-                    shift = _needed_shift(rect.left(), rect.right(), view.left(), view.right())
-                    prop = "contentX"
-                if abs(shift) < 0.5:
-                    continue
-                lo, hi = _bounds(flick, axis)
-                start = float(flick.property(prop))
-                end = min(max(start + shift, lo), hi)
-                if abs(end - start) < 0.5:
-                    continue
-                flick.setProperty(prop, end)
-                moved = True
-                key = (item_key(flick), axis)
-                if key in records:
-                    records[key].end = end
-                else:
-                    records[key] = ScrollRecord(describe_flickable(flick), axis, start, end)
-        if not moved:
+    depth = sum(1 for a in ancestors(item) if a.inherits("QQuickFlickable"))
+    for _ in range(depth + 1):
+        if not _reveal_pass(item, records):
             break
         for flick in [a for a in ancestors(item) if a.inherits("QQuickItemView")]:
             QMetaObject.invokeMethod(flick, "forceLayout")

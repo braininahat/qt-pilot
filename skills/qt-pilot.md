@@ -114,7 +114,7 @@ qt-pilot scroll down 300                # wheel-scroll at the window centre
 
 What `click` guarantees:
 
-- **Scrolled into view.** Every `ListView` / `ScrollView` / `Flickable` around the target is scrolled until the target is inside the window and not clipped; the output says what was scrolled (`after scrolling ScrollView "form" y 0->974`). The click lands in the centre of the visible part.
+- **Scrolled into view.** Every `ListView` / `ScrollView` / `Flickable` around the target is scrolled until the target is inside the window and not clipped — nested ones too, e.g. a list embedded below the fold of a scrolling page; the output says what was scrolled (`after scrolling ListView "devices" y 0->1080 after scrolling ScrollView "page" y 0->297`). The click lands in the centre of the visible part.
 - **Refused, not faked.** If the target cannot be made visible (outside the window with nothing to scroll, or clipped by a non-scrolling parent), is disabled, or is behind an open modal popup, the command exits 1 and nothing is clicked. Coordinates outside the window are refused too.
 
 **Click by text** (`--text`) matches text exactly (stripped). It reaches non-interactive labels too — e.g. a `Label` in a patient list whose row has a `MouseArea`; the click goes to whatever handles clicks there. 0 matches → error with near misses; several → error listing `--nth 1 ... --nth N` with positions and refs. Prefer `--text` when the label is unique: it does not depend on a ref being fresh. A Button and the label inside it count as one match. A non-clickable container (`Page`, section card) whose `title` holds the text never matches itself — the label that draws the title does; a title nothing draws is not visible text and does not match (the error says so).

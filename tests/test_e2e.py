@@ -101,6 +101,21 @@ class TestEnsureVisible:
         assert app.eval("lastPatient") == "Frances Allen"
         assert app.eval("loadLaterClicks") == 0
 
+    def test_list_below_the_fold_inside_a_page_scroller(self, app: App):
+        # The embedded list is entirely below the page's fold: it has to be
+        # scrolled within its own bounds first, then the page brings it in.
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Device 30")
+        assert proc.returncode == 0, proc.stderr
+        assert 'after scrolling ListView "deviceList" y 0->' in proc.stdout, proc.stdout
+        assert 'after scrolling ScrollView "settingsScroll" y 0->' in proc.stdout, proc.stdout
+        assert app.eval("lastDevice") == 30
+        # And back up to the first row, then the last one.
+        assert app.cli("click", "--text", "Device 0").returncode == 0
+        assert app.eval("lastDevice") == 0
+        assert app.cli("click", "--text", "Device 39").returncode == 0
+        assert app.eval("lastDevice") == 39
+
     def test_coordinates_outside_the_window_error(self, app: App):
         proc = app.cli("click", "10", "5000")
         assert proc.returncode == 1, proc.stdout

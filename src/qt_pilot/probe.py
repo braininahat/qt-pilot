@@ -468,7 +468,8 @@ class Probe(QObject):
             else:
                 why = "it lies outside the window"
             tried = ("; scrolling " + ", ".join(
-                f"{s.flickable} {s.axis} {s.start:.0f}->{s.end:.0f}" for s in scrolled)
+                f"{d['flickable']} {d['axis']} {d['from']:g}->{d['to']:g}"
+                for d in (s.as_dict() for s in scrolled))
                 + " did not help") if scrolled else "; no scrollable ancestor can bring it in"
             raise NotVisibleError(
                 f"cannot make {target.describe()} visible: {why}; {where}{tried}. "

@@ -119,7 +119,10 @@ clicked @e75 [Button] "Skip" at (704,1100) after scrolling ScrollView "feedback"
 Before `click` / `fill` / `type` / `scroll-to`, the target is scrolled into view:
 every `Flickable` / `ListView` / `ScrollView` ancestor is scrolled (clamped to its
 content) until the item lies inside the window and inside every clipping
-ancestor. The click lands in the centre of the visible part. If the item cannot
+ancestor. Nested scrollers are handled from the inside out — a list embedded
+below the fold of a scrolling page is first scrolled within its own bounds,
+then the page brings the list in — at any nesting depth. The click lands in the
+centre of the visible part. If the item cannot
 be made visible (outside the window with nothing to scroll, clipped by a
 non-scrolling `clip: true` parent), the command fails and nothing is clicked.
 Coordinates outside the window are refused too. Snapshot lines mark such items

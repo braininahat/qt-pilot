@@ -35,6 +35,7 @@ ApplicationWindow {
     property int deleteAllClicks: 0
     property int wipeClicks: 0
     property int reportsClicks: 0
+    property int lastDevice: -1
 
     function navigateTo(page) {
         currentPage = page
@@ -46,6 +47,9 @@ ApplicationWindow {
         deleteAllClicks = 0
         wipeClicks = 0
         reportsClicks = 0
+        lastDevice = -1
+        settingsScroll.contentItem.contentY = 0
+        deviceList.positionViewAtBeginning()
         signInClicks = 0
         keepClicks = 0
         discardClicks = 0
@@ -419,6 +423,46 @@ ApplicationWindow {
                     width: 100
                     height: 40
                     title: "Reports"
+                }
+            }
+        }
+
+        Column {
+            id: reviewRight
+            x: 420
+            y: 20
+            width: 360
+            spacing: 8
+
+            // A scrolling settings page holding an embedded list (its own
+            // scroller) that starts below the fold, followed by more content.
+            ScrollView {
+                id: settingsScroll
+                objectName: "settingsScroll"
+                width: 340
+                height: 200
+
+                Column {
+                    width: settingsScroll.availableWidth
+                    spacing: 10
+                    Text { text: "Settings" }
+                    Item { width: 1; height: 400 }
+                    ListView {
+                        id: deviceList
+                        objectName: "deviceList"
+                        width: 300
+                        height: 160
+                        clip: true
+                        cacheBuffer: 5000  // instantiate every row, deterministically
+                        model: 40
+                        delegate: Button {
+                            width: 300
+                            height: 40
+                            text: "Device " + index
+                            onClicked: window.lastDevice = index
+                        }
+                    }
+                    Item { width: 1; height: 2000 }
                 }
             }
         }
