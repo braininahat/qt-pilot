@@ -11,6 +11,7 @@ from PySide6.QtNetwork import QHostAddress, QTcpServer
 
 log = logging.getLogger(__name__)
 
+ERROR_PARSE = -32700
 ERROR_METHOD_NOT_FOUND = -32601
 ERROR_INVALID_REQUEST = -32600
 ERROR_INVALID_PARAMS = -32602
@@ -71,7 +72,14 @@ class PilotServer(QObject):
                 continue
             try:
                 req = json.loads(line)
-            except json.JSONDecodeError:
+            except json.JSONDecodeError as exc:
+                log.warning("qt-pilot: unparseable request: %s", exc)
+                self._write(sock, {
+                    "jsonrpc": "2.0",
+                    "error": {"code": ERROR_PARSE,
+                              "message": f"Parse error: {exc}"},
+                    "id": None,
+                })
                 continue
             self._handle_request(sock, req)
 
@@ -106,9 +114,12 @@ class PilotServer(QObject):
                 "id": request_id,
             })
         except Exception as exc:
+            kind = getattr(exc, "kind", type(exc).__name__)
+            log.info("qt-pilot: %s failed (%s): %s", method, kind, exc)
             self._write(sock, {
                 "jsonrpc": "2.0",
-                "error": {"code": ERROR_INTERNAL, "message": str(exc)},
+                "error": {"code": ERROR_INTERNAL, "message": str(exc),
+                          "data": {"kind": kind}},
                 "id": request_id,
             })
 
@@ -118,6 +129,7 @@ class PilotServer(QObject):
             "screenshot": lambda: self._probe.screenshot(**params),
             "click": lambda: self._probe.click(**params),
             "click_coord": lambda: self._probe.click_coord(**params),
+            "scroll_to": lambda: self._probe.scroll_to(**params),
             "fill": lambda: self._probe.fill(**params),
             "type_text": lambda: self._probe.type_text(**params),
             "press": lambda: self._probe.press(**params),

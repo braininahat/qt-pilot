@@ -1,0 +1,511 @@
+"""Locating QML items: descriptions, visibility, scrolling into view, text search.
+
+Everything here runs on the GUI thread (the probe server lives there) and
+works on live ``QQuickItem`` wrappers. Nothing is platform specific.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterator
+
+from PySide6.QtCore import QMetaObject, QRectF, Qt
+from PySide6.QtQuick import QQuickItem
+from PySide6.QtWidgets import QApplication
+from shiboken6 import getCppPointer, isValid
+
+# Qt Quick Controls types that accept user interaction (matched as a suffix of
+# the display class, so app-specific subclasses like "ThemedButton" count).
+INTERACTIVE_SUFFIXES = frozenset({
+    "Button", "TextField", "TextInput", "TextArea",
+    "ComboBox", "CheckBox", "Switch", "Slider",
+    "SpinBox", "RadioButton", "TabButton", "MenuItem",
+    "ScrollBar", "Dial", "RangeSlider", "Tumbler",
+})
+
+# C++ base classes of interactive controls, matched with QObject.inherits()
+# so QML components whose names don't end in a known suffix still count
+# (e.g. ItemDelegate subclasses, a "PatientRow" built on AbstractButton).
+INTERACTIVE_BASES = (
+    "QQuickAbstractButton",  # Button, ItemDelegate, CheckBox, MenuItem, ...
+    "QQuickTextInput",       # TextField, TextInput
+    "QQuickTextEdit",        # TextArea, TextEdit
+    "QQuickComboBox", "QQuickSlider", "QQuickRangeSlider", "QQuickSpinBox",
+    "QQuickScrollBar", "QQuickDial", "QQuickTumbler",
+)
+
+# QML properties that commonly hold user-visible text, in priority order.
+TEXT_PROPS = ("text", "placeholderText", "currentText", "displayText",
+              "title", "label", "description")
+# Of those, the ones that hold *state* (the current value) rather than a
+# label; they are shown in snapshots but never used as identity labels.
+STATE_PROPS = frozenset({"currentText", "displayText"})
+
+LABEL_SEPARATOR = " | "
+LABEL_MORE = "..."     # appended as a last part when a label was capped
+LABEL_MAX_PARTS = 8    # descendant texts used for a composite label
+DISPLAY_LABEL_MAX = 80
+SCROLL_PASSES = 3  # nested flickables converge in <= 2 passes in practice
+
+
+# ----------------------------------------------------------------------------
+# Errors — each has a ``kind`` the server reports in the JSON-RPC error data
+# ----------------------------------------------------------------------------
+
+class TargetError(ValueError):
+    """The requested target cannot be acted on."""
+
+    kind = "target"
+
+
+class StaleRefError(TargetError):
+    kind = "stale_ref"
+
+
+class NotVisibleError(TargetError):
+    kind = "not_visible"
+
+
+class BlockedError(TargetError):
+    kind = "blocked"
+
+
+class DisabledError(TargetError):
+    kind = "disabled"
+
+
+class NoMatchError(TargetError):
+    kind = "no_match"
+
+
+class AmbiguousError(TargetError):
+    kind = "ambiguous"
+
+
+# ----------------------------------------------------------------------------
+# Item description
+# ----------------------------------------------------------------------------
+
+@dataclass
+class Desc:
+    """What an item is, as far as targeting is concerned."""
+
+    cls: str                 # display class, e.g. "Button", "MouseArea"
+    text: str | None         # text shown in snapshots (may be truncated)
+    label: str | None        # identity label: compared to detect stale refs
+    kind: str | None         # "control" | "MouseArea" | "TapHandler" | None
+
+
+def item_key(item: QQuickItem) -> int:
+    """Identity of the underlying C++ object."""
+    return int(getCppPointer(item)[0])
+
+
+def display_cls(item: QQuickItem) -> str:
+    cls = item.metaObject().className()
+    name = cls.split("_QMLTYPE_")[0]      # "LoginPage_QMLTYPE_42" -> "LoginPage"
+    name = name.rsplit("::", 1)[-1]       # "QQuick::Button" -> "Button"
+    if name.startswith("QQuick") and len(name) > len("QQuick"):
+        name = name[len("QQuick"):]       # "QQuickMouseArea" -> "MouseArea"
+    return name
+
+
+def is_shown(item: QQuickItem) -> bool:
+    """Effectively visible (all ancestors visible) and non-zero size."""
+    return item.isVisible() and item.width() > 0 and item.height() > 0
+
+
+def is_text_input(item: QQuickItem) -> bool:
+    return item.inherits("QQuickTextInput") or item.inherits("QQuickTextEdit")
+
+
+def is_masked(item: QQuickItem) -> bool:
+    """True when a single-line field shows something other than its text.
+
+    Password echo modes (and input masks) make ``displayText`` differ from
+    ``text``. (``echoMode`` itself cannot be read from Python: its enum type
+    has no PySide converter.)
+    """
+    if not item.inherits("QQuickTextInput"):
+        return False
+    return (item.property("displayText") or "") != (item.property("text") or "")
+
+
+def _enum_value(val: object) -> int:
+    return val.value if hasattr(val, "value") else int(val)  # type: ignore[arg-type]
+
+
+# A single-line field's on-screen text is its displayText (bullets for a
+# password), never its raw text.
+_TEXT_INPUT_PROPS = ("displayText",) + tuple(
+    p for p in TEXT_PROPS if p not in ("text", "displayText"))
+
+
+def own_text(item: QQuickItem) -> tuple[str | None, str | None]:
+    """First non-empty text-like property and its name."""
+    props = _TEXT_INPUT_PROPS if item.inherits("QQuickTextInput") else TEXT_PROPS
+    for prop in props:
+        try:
+            val = item.property(prop)
+        except RuntimeError:
+            # A property of a type PySide cannot convert is not a string,
+            # so it is not text: nothing is lost by moving on.
+            continue
+        if val and isinstance(val, str) and val.strip():
+            return val.strip(), prop
+    return None, None
+
+
+def handler_kind(item: QQuickItem) -> str | None:
+    """How an item accepts clicks, or None if it does not."""
+    if any(item.inherits(base) for base in INTERACTIVE_BASES):
+        return "control"
+    if any(display_cls(item).endswith(s) for s in INTERACTIVE_SUFFIXES):
+        return "control"
+    if item.inherits("QQuickMouseArea"):
+        buttons = item.property("acceptedButtons")
+        if buttons is not None and _enum_value(buttons) & _enum_value(Qt.MouseButton.LeftButton):
+            return "MouseArea"
+        return None
+    for child in item.children():
+        if child.inherits("QQuickTapHandler") and child.property("enabled"):
+            return "TapHandler"
+    return None
+
+
+def descendant_texts(item: QQuickItem, skip: QQuickItem | None = None,
+                     limit: int = LABEL_MAX_PARTS) -> list[str]:
+    """Visible text of ``item``'s descendants in tree order.
+
+    A descendant repeating its nearest text-bearing ancestor's text (a
+    Button's inner label) is not repeated. At most ``limit`` texts are
+    collected; if there are more, the list ends with ``LABEL_MORE`` so the
+    cap is visible (and the walk stops early — a MouseArea covering a whole
+    page would otherwise read the entire page on every snapshot).
+    """
+    out: list[str] = []
+
+    def walk(node: QQuickItem, parent_text: str | None) -> bool:
+        for child in node.childItems():
+            if skip is not None and child is skip:
+                continue
+            if not isValid(child) or not is_shown(child):
+                continue
+            text, _ = own_text(child)
+            if text and text != parent_text:
+                if len(out) == limit:
+                    out.append(LABEL_MORE)
+                    return False
+                out.append(text)
+            if not walk(child, text or parent_text):
+                return False
+        return True
+
+    walk(item, None)
+    return out
+
+
+def _fills_parent(item: QQuickItem, parent: QQuickItem) -> bool:
+    return (abs(item.x()) < 1 and abs(item.y()) < 1
+            and abs(item.width() - parent.width()) < 1
+            and abs(item.height() - parent.height()) < 1)
+
+
+def describe(item: QQuickItem) -> Desc:
+    """Class, display text, identity label and click-handler kind of an item.
+
+    Identity label rules (used to detect that a ref no longer means what it
+    meant when it was issued):
+
+    * Text inputs: their ``placeholderText`` — never the typed ``text``, so
+      filling a field does not invalidate its ref.
+    * Value controls (ComboBox, SpinBox): no label — ``currentText`` /
+      ``displayText`` are state, not identity.
+    * Other items: their own text; for clickable items without one, the text
+      of their visible descendants joined with " | " — and, for a MouseArea
+      with no text of its own that exactly fills its parent (the usual
+      ``MouseArea { anchors.fill: parent }`` delegate), the parent's.
+    """
+    cls = display_cls(item)
+    kind = handler_kind(item)
+    text, prop = own_text(item)
+
+    if is_text_input(item):
+        placeholder = item.property("placeholderText")
+        label = placeholder.strip() if isinstance(placeholder, str) and placeholder.strip() else None
+    elif prop in STATE_PROPS:
+        label = None
+    else:
+        label = text
+
+    if text is None and kind is not None:
+        parts = descendant_texts(item)
+        parent = item.parentItem()
+        if (not parts and kind == "MouseArea" and parent is not None
+                and _fills_parent(item, parent)):
+            parts = descendant_texts(parent, skip=item)
+        if parts:
+            label = LABEL_SEPARATOR.join(parts)
+            text = label
+
+    if text is not None and len(text) > DISPLAY_LABEL_MAX:
+        text = text[:DISPLAY_LABEL_MAX - 3] + "..."
+    return Desc(cls=cls, text=text, label=label, kind=kind)
+
+
+def describe_flickable(flick: QQuickItem) -> str:
+    """Human-readable name of a scrollable container."""
+    host = flick
+    parent = flick.parentItem()
+    if (display_cls(flick) == "Flickable" and parent is not None
+            and parent.inherits("QQuickScrollView")):
+        host = parent  # the Flickable a ScrollView wraps: name the ScrollView
+    name = display_cls(host)
+    if host.objectName():
+        return f'{name} "{host.objectName()}"'
+    return name
+
+
+# ----------------------------------------------------------------------------
+# Geometry and visibility
+# ----------------------------------------------------------------------------
+
+def scene_rect(item: QQuickItem) -> QRectF:
+    return item.mapRectToScene(QRectF(0, 0, item.width(), item.height()))
+
+
+def window_rect(item: QQuickItem) -> QRectF:
+    window = item.window()
+    if window is None:
+        raise NotVisibleError("item is not in a window")
+    return QRectF(0, 0, window.width(), window.height())
+
+
+def clips_children(item: QQuickItem) -> bool:
+    """Children outside this item's bounds are not visible/reachable.
+
+    Flickables count even with ``clip: false``: their content outside the
+    viewport is scrolled away, and whatever is drawn there belongs to the
+    neighbouring UI as far as a click is concerned.
+    """
+    return item.clip() or item.inherits("QQuickFlickable")
+
+
+def ancestors(item: QQuickItem) -> Iterator[QQuickItem]:
+    parent = item.parentItem()
+    while parent is not None:
+        yield parent
+        parent = parent.parentItem()
+
+
+def is_ancestor(candidate: QQuickItem, item: QQuickItem) -> bool:
+    return any(a is candidate for a in ancestors(item))
+
+
+def visible_rect(item: QQuickItem) -> tuple[QRectF, QQuickItem | None]:
+    """Part of ``item`` that is on screen, in scene coordinates.
+
+    Returns the rect (possibly empty) and the innermost ancestor that cut it
+    away entirely (None if nothing did, or the window did).
+    """
+    rect = scene_rect(item).intersected(window_rect(item))
+    culprit = None
+    for anc in ancestors(item):
+        if clips_children(anc):
+            clipped = rect.intersected(scene_rect(anc))
+            if clipped.isEmpty() and not rect.isEmpty():
+                culprit = anc
+            rect = clipped
+    return rect, culprit
+
+
+def _viewport_in(flick: QQuickItem) -> QRectF:
+    """Part of a flickable's viewport that is itself on screen, in its coords."""
+    rect = scene_rect(flick).intersected(window_rect(flick))
+    for anc in ancestors(flick):
+        if clips_children(anc):
+            rect = rect.intersected(scene_rect(anc))
+    return flick.mapRectFromScene(rect)
+
+
+def _bounds(flick: QQuickItem, axis: str) -> tuple[float, float]:
+    if axis == "y":
+        origin, size = flick.property("originY"), flick.property("contentHeight")
+        lead, trail, view = flick.property("topMargin"), flick.property("bottomMargin"), flick.height()
+    else:
+        origin, size = flick.property("originX"), flick.property("contentWidth")
+        lead, trail, view = flick.property("leftMargin"), flick.property("rightMargin"), flick.width()
+    lo = origin - lead
+    hi = origin + size + trail - view
+    return lo, max(lo, hi)
+
+
+def _needed_shift(lo_edge: float, hi_edge: float, view_lo: float, view_hi: float) -> float:
+    """Content offset change that brings [lo_edge, hi_edge] inside the view."""
+    if hi_edge - lo_edge > view_hi - view_lo:  # bigger than the view: centre it
+        return (lo_edge + hi_edge) / 2 - (view_lo + view_hi) / 2
+    if lo_edge < view_lo:
+        return lo_edge - view_lo
+    if hi_edge > view_hi:
+        return hi_edge - view_hi
+    return 0.0
+
+
+@dataclass
+class ScrollRecord:
+    flickable: str
+    axis: str
+    start: float
+    end: float
+
+    def as_dict(self) -> dict:
+        # "+ 0.0" turns a -0.0 content offset into 0.0
+        return {"flickable": self.flickable, "axis": self.axis,
+                "from": round(self.start, 1) + 0.0, "to": round(self.end, 1) + 0.0}
+
+
+def ensure_visible(item: QQuickItem) -> list[ScrollRecord]:
+    """Scroll every Flickable/ListView/ScrollView ancestor so ``item`` shows.
+
+    Works innermost to outermost, then repeats (nested scrollers can need a
+    second pass). Content offsets are clamped to each flickable's real
+    extent, so this never over-scrolls. Returns what was scrolled; the caller
+    re-reads the item's visible rect to decide whether it worked.
+    """
+    records: dict[tuple[int, str], ScrollRecord] = {}
+    for _ in range(SCROLL_PASSES):
+        moved = False
+        for flick in [a for a in ancestors(item) if a.inherits("QQuickFlickable")]:
+            view = _viewport_in(flick)
+            if view.isEmpty():
+                continue  # an outer scroller has to bring this one in first
+            rect = item.mapRectToItem(flick, QRectF(0, 0, item.width(), item.height()))
+            for axis in ("y", "x"):
+                if axis == "y":
+                    shift = _needed_shift(rect.top(), rect.bottom(), view.top(), view.bottom())
+                    prop = "contentY"
+                else:
+                    shift = _needed_shift(rect.left(), rect.right(), view.left(), view.right())
+                    prop = "contentX"
+                if abs(shift) < 0.5:
+                    continue
+                lo, hi = _bounds(flick, axis)
+                start = float(flick.property(prop))
+                end = min(max(start + shift, lo), hi)
+                if abs(end - start) < 0.5:
+                    continue
+                flick.setProperty(prop, end)
+                moved = True
+                key = (item_key(flick), axis)
+                if key in records:
+                    records[key].end = end
+                else:
+                    records[key] = ScrollRecord(describe_flickable(flick), axis, start, end)
+        if not moved:
+            break
+        for flick in [a for a in ancestors(item) if a.inherits("QQuickItemView")]:
+            QMetaObject.invokeMethod(flick, "forceLayout")
+        QApplication.processEvents()
+        if not isValid(item):
+            raise StaleRefError("the item was destroyed while scrolling it into view "
+                                "(a recycled view delegate?) — take a new snapshot")
+    return list(records.values())
+
+
+def blocking_popup(item: QQuickItem) -> QQuickItem | None:
+    """The modal popup that would swallow a click on ``item``, if any.
+
+    Looks at the window overlay from the topmost popup down: the first popup
+    that contains the item means it is reachable; the first *modal* popup
+    that does not contain it blocks it.
+    """
+    window = item.window()
+    if window is None:
+        return None
+    overlays = [c for c in window.contentItem().childItems() if c.inherits("QQuickOverlay")]
+    for overlay in overlays:
+        popups = [c for c in overlay.childItems()
+                  if c.inherits("QQuickPopupItem") and c.isVisible()]
+        popups.sort(key=lambda c: c.z())  # stable: equal z keeps stacking order
+        for popup_item in reversed(popups):
+            if popup_item is item or is_ancestor(popup_item, item):
+                return None
+            popup = popup_item.parent()
+            if popup is not None and popup.property("modal"):
+                return popup_item
+    return None
+
+
+def popup_name(popup_item: QQuickItem) -> str:
+    popup = popup_item.parent()
+    if popup is None:
+        return "popup"
+    name = popup.metaObject().className().split("_QMLTYPE_")[0]
+    if name.startswith("QQuick"):
+        name = name[len("QQuick"):]
+    return f'{name} "{popup.objectName()}"' if popup.objectName() else name
+
+
+# ----------------------------------------------------------------------------
+# Text search
+# ----------------------------------------------------------------------------
+
+@dataclass
+class TextMatch:
+    item: QQuickItem
+    desc: Desc
+    text: str
+    rect: QRectF
+
+
+def _walk_shown(item: QQuickItem) -> Iterator[QQuickItem]:
+    if not isValid(item) or not is_shown(item):
+        return
+    yield item
+    for child in item.childItems():
+        yield from _walk_shown(child)
+
+
+def find_text(root: QQuickItem, query: str, contains: bool) -> tuple[list[TextMatch], int]:
+    """Visible items whose own text matches ``query``.
+
+    "Visible" means effectively visible with a non-zero size — items scrolled
+    out of a view still count (acting on one scrolls it into view). Exact
+    match compares the stripped text; ``contains`` is a case-insensitive
+    substring match.
+
+    The same text often appears at several nesting levels (a Button and the
+    label inside it). Those nested duplicates are folded: a non-clickable
+    match inside another match, or a non-clickable match that contains a
+    clickable match, is dropped in favour of the other. Returns the kept
+    matches in reading order (top-to-bottom, left-to-right) and the number of
+    folded matches.
+    """
+    needle = query.strip()
+    raw: list[TextMatch] = []
+    for item in _walk_shown(root):
+        text, _ = own_text(item)
+        if text is None:
+            continue
+        hit = (needle.lower() in text.lower()) if contains else (text == needle)
+        if hit:
+            raw.append(TextMatch(item=item, desc=describe(item), text=text,
+                                 rect=scene_rect(item)))
+
+    matched_keys = {item_key(m.item): m for m in raw}
+    kept: list[TextMatch] = []
+    folded = 0
+    for m in raw:
+        anc_matches = [matched_keys[item_key(a)] for a in ancestors(m.item)
+                       if item_key(a) in matched_keys]
+        if m.desc.kind is None and anc_matches:
+            folded += 1
+            continue
+        if m.desc.kind is None and any(
+                o is not m and o.desc.kind is not None and is_ancestor(m.item, o.item)
+                for o in raw):
+            folded += 1
+            continue
+        kept.append(m)
+    kept.sort(key=lambda m: (round(m.rect.y()), round(m.rect.x())))
+    return kept, folded

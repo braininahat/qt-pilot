@@ -5,62 +5,398 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: window
     visible: true
-    width: 640
-    height: 480
+    width: 800
+    height: 700
     title: "qt-pilot test app"
 
     property string currentPage: "main"
+
+    // State the tests observe through `qt-pilot eval`.
+    property int signInClicks: 0
+    property int keepClicks: 0
+    property int discardClicks: 0
+    property int recordPage: 0          // 0: "Keep Recording", 1: "Discard Recording"
+    property bool recording: false
+    property int recordToggles: 0
+    property bool transientActive: true
+    property int transientClicks: 0
+    property string lastDeleted: ""
+    property int skipClicks: 0
+    property string lastPatient: ""
+    property int clippedClicks: 0
+    property int beyondClicks: 0
+    property int dialogClicks: 0
+    property int loadLaterClicks: 0
+    property string lastTapped: ""
+    property string lastPicked: ""
+    property int cardClicks: 0
 
     function navigateTo(page) {
         currentPage = page
     }
 
-    ColumnLayout {
+    function resetState() {
+        currentPage = "main"
+        signInClicks = 0
+        keepClicks = 0
+        discardClicks = 0
+        recordPage = 0
+        recording = false
+        recordToggles = 0
+        transientActive = true
+        transientClicks = 0
+        lastDeleted = ""
+        skipClicks = 0
+        lastPatient = ""
+        clippedClicks = 0
+        beyondClicks = 0
+        dialogClicks = 0
+        loadLaterClicks = 0
+        lastTapped = ""
+        lastPicked = ""
+        cardClicks = 0
+        loadTimer.stop()
+        saveTimer.stop()
+        loadedText.visible = false
+        savingText.visible = true
+        modal.close()
+        usernameField.text = ""
+        passwordField.text = ""
+        formScroll.contentItem.contentY = 0
+        patientList.positionViewAtBeginning()
+        return true
+    }
+
+    function formScrollY() {
+        return formScroll.contentItem.contentY
+    }
+
+    function patientListY() {
+        return patientList.contentY
+    }
+
+    // Busy-loops the GUI thread; the CLI's --timeout tests use it.
+    function blockFor(ms) {
+        var t0 = Date.now()
+        while (Date.now() - t0 < ms) {}
+        return ms
+    }
+
+    RowLayout {
         anchors.fill: parent
         anchors.margins: 20
-        spacing: 12
+        spacing: 20
 
-        Text {
-            text: "Test Application"
-            font.pixelSize: 24
+        // ---- Left column: the original form + ref-invalidation fixtures ----
+        ColumnLayout {
+            Layout.preferredWidth: 360
+            Layout.fillHeight: true
+            spacing: 8
+
+            Text {
+                text: "Test Application"
+                font.pixelSize: 24
+            }
+
+            Text {
+                text: "Page: " + window.currentPage
+                font.pixelSize: 14
+            }
+
+            TextField {
+                id: usernameField
+                objectName: "usernameField"
+                placeholderText: "Username"
+                Layout.fillWidth: true
+            }
+
+            TextField {
+                id: passwordField
+                placeholderText: "Password"
+                echoMode: TextInput.Password
+                Layout.fillWidth: true
+            }
+
+            Button {
+                id: loginButton
+                objectName: "signInButton"
+                text: "Sign In"
+                Layout.fillWidth: true
+                onClicked: window.signInClicks++
+            }
+
+            Button {
+                id: otherButton
+                text: "Other Action"
+                Layout.fillWidth: true
+                enabled: false
+            }
+
+            CheckBox {
+                id: rememberMe
+                text: "Remember me"
+            }
+
+            // Page switch that invalidates refs: both pages put their only
+            // button at exactly the same place. Clicking "Keep Recording"
+            // switches to the page whose button is "Discard Recording".
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                Layout.maximumHeight: 40
+                currentIndex: window.recordPage
+
+                Item {
+                    Button {
+                        anchors.fill: parent
+                        text: "Keep Recording"
+                        onClicked: {
+                            window.keepClicks++
+                            window.recordPage = 1
+                        }
+                    }
+                }
+                Item {
+                    Button {
+                        anchors.fill: parent
+                        text: "Discard Recording"
+                        onClicked: window.discardClicks++
+                    }
+                }
+            }
+
+            // Same item, label flips after a click.
+            Button {
+                Layout.fillWidth: true
+                text: window.recording ? "Stop Recording" : "Start Recording"
+                onClicked: {
+                    window.recording = !window.recording
+                    window.recordToggles++
+                }
+            }
+
+            // Destroyed when transientActive goes false.
+            Loader {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                active: window.transientActive
+                sourceComponent: Button {
+                    text: "Transient Action"
+                    onClicked: window.transientClicks++
+                }
+            }
+
+            // Two buttons with the same text.
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    text: "Delete"
+                    onClicked: window.lastDeleted = "first"
+                }
+                Button {
+                    text: "Delete"
+                    onClicked: window.lastDeleted = "second"
+                }
+            }
+
+            // A card whose MouseArea label would be every text in it.
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                color: "#f4f4f4"
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: window.cardClicks++
+                }
+                Row {
+                    spacing: 4
+                    Repeater {
+                        model: 10
+                        Text { text: "c" + index }
+                    }
+                }
+            }
+
+            Item { Layout.fillHeight: true }
         }
 
-        Text {
-            text: "Page: " + window.currentPage
-            font.pixelSize: 14
-        }
-
-        TextField {
-            id: usernameField
-            placeholderText: "Username"
+        // ---- Right column: scrolling, delegates, clipping, waits, popup ----
+        ColumnLayout {
             Layout.fillWidth: true
-        }
+            Layout.fillHeight: true
+            spacing: 8
 
-        TextField {
-            id: passwordField
-            placeholderText: "Password"
-            echoMode: TextInput.Password
-            Layout.fillWidth: true
-        }
+            // A button far below the fold: outside the ScrollView viewport
+            // AND outside the window until the view is scrolled.
+            ScrollView {
+                id: formScroll
+                objectName: "formScroll"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 120
 
-        Button {
-            id: loginButton
-            text: "Sign In"
-            Layout.fillWidth: true
-        }
+                Column {
+                    width: formScroll.availableWidth
+                    spacing: 8
 
-        Button {
-            id: otherButton
-            text: "Other Action"
-            Layout.fillWidth: true
-            enabled: false
-        }
+                    Text { text: "Feedback form" }
+                    Item { width: 1; height: 1200 }
+                    Button {
+                        objectName: "skipButton"
+                        text: "Skip"
+                        onClicked: window.skipClicks++
+                    }
+                }
+            }
 
-        CheckBox {
-            id: rememberMe
-            text: "Remember me"
-        }
+            // Delegates that are clickable only through a MouseArea; their
+            // text lives in a sibling Text. Rows past the 4th are below the
+            // fold (clipped by the list, overlapping the controls under it).
+            ListView {
+                id: patientList
+                objectName: "patientList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 150
+                clip: true
+                cacheBuffer: 2000  // instantiate every row, deterministically
+                model: ["Ada Lovelace", "Alan Turing", "Grace Hopper",
+                        "Katherine Johnson", "Edsger Dijkstra", "Barbara Liskov",
+                        "Donald Knuth", "Frances Allen", "John Backus",
+                        "Radia Perlman"]
+                delegate: Rectangle {
+                    width: ListView.view.width
+                    height: 40
+                    color: index % 2 ? "#eeeeee" : "#ffffff"
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: window.lastPatient = modelData
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: 8
+                        text: modelData
+                    }
+                }
+            }
 
-        Item { Layout.fillHeight: true }
+            // Clipped by a parent that cannot scroll.
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                clip: true
+                Button {
+                    y: 60
+                    text: "Clipped Away"
+                    onClicked: window.clippedClicks++
+                }
+            }
+
+            RowLayout {
+                Button {
+                    text: "Load Later"
+                    onClicked: {
+                        window.loadLaterClicks++
+                        loadTimer.start()
+                    }
+                }
+                Text {
+                    id: loadedText
+                    text: "Loaded!"
+                    visible: false
+                }
+            }
+
+            RowLayout {
+                Button {
+                    text: "Finish Saving"
+                    onClicked: saveTimer.start()
+                }
+                Text {
+                    id: savingText
+                    text: "Saving..."
+                }
+            }
+
+            Button {
+                text: "Open Dialog"
+                onClicked: modal.open()
+            }
+
+            // Repeater delegates clickable only through a TapHandler.
+            Row {
+                spacing: 8
+                Repeater {
+                    model: ["Tap One", "Tap Two"]
+                    delegate: Rectangle {
+                        width: 100
+                        height: 40
+                        color: "#ddeeff"
+                        TapHandler { onTapped: window.lastTapped = modelData }
+                        Text {
+                            anchors.centerIn: parent
+                            text: modelData
+                        }
+                    }
+                }
+            }
+
+            // ItemDelegate rows: a control whose class name ends in none of
+            // the known suffixes.
+            Row {
+                spacing: 8
+                Repeater {
+                    model: ["Pick Alpha", "Pick Beta"]
+                    delegate: ItemDelegate {
+                        width: 100
+                        height: 40
+                        text: modelData
+                        onClicked: window.lastPicked = modelData
+                    }
+                }
+            }
+
+            Item { Layout.fillHeight: true }
+        }
+    }
+
+    // Entirely outside the window, with nothing that could scroll it in.
+    Button {
+        x: 100
+        y: window.height + 200
+        text: "Beyond Window"
+        onClicked: window.beyondClicks++
+    }
+
+    Popup {
+        id: modal
+        objectName: "confirmDialog"
+        modal: true
+        x: 250
+        y: 250
+        width: 300
+        height: 120
+        closePolicy: Popup.NoAutoClose
+        contentItem: Column {
+            spacing: 8
+            Text { text: "Really?" }
+            Button {
+                text: "Close Dialog"
+                onClicked: {
+                    window.dialogClicks++
+                    modal.close()
+                }
+            }
+        }
+    }
+
+    Timer {
+        id: loadTimer
+        interval: 300
+        onTriggered: loadedText.visible = true
+    }
+
+    Timer {
+        id: saveTimer
+        interval: 300
+        onTriggered: savingText.visible = false
     }
 }

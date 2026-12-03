@@ -1,86 +1,110 @@
-"""Tests for RefRegistry."""
+"""Tests for RefRegistry: refs are identity+label bindings, never reused."""
 
 from qt_pilot.registry import RefRegistry
 
 
+def reg_with(*objs: object) -> tuple[RefRegistry, list[str]]:
+    reg = RefRegistry()
+    reg.new_generation()
+    refs = [reg.register(o, id(o), "Button", f"label {i}") for i, o in enumerate(objs)]
+    return reg, refs
+
+
 class TestRefRegistry:
     def test_register_returns_ref(self):
-        reg = RefRegistry()
-        obj = object()
-        ref = reg.register(obj)
-        assert ref == "@e1"
+        _, refs = reg_with(object())
+        assert refs == ["@e1"]
 
     def test_register_increments(self):
-        reg = RefRegistry()
-        r1 = reg.register(object())
-        r2 = reg.register(object())
-        assert r1 == "@e1"
-        assert r2 == "@e2"
+        _, refs = reg_with(object(), object())
+        assert refs == ["@e1", "@e2"]
 
-    def test_register_deduplicates(self):
+    def test_same_item_and_label_keeps_its_ref(self):
         reg = RefRegistry()
         obj = object()
-        r1 = reg.register(obj)
-        r2 = reg.register(obj)
+        r1 = reg.register(obj, 1, "Button", "OK")
+        reg.new_generation()
+        r2 = reg.register(obj, 1, "Button", "OK")
         assert r1 == r2
         assert len(reg) == 1
 
-    def test_resolve(self):
+    def test_label_change_issues_a_new_ref_and_keeps_the_old_binding(self):
         reg = RefRegistry()
         obj = object()
-        ref = reg.register(obj)
-        assert reg.resolve(ref) is obj
+        old = reg.register(obj, 1, "Button", "Start")
+        new = reg.register(obj, 1, "Button", "Stop")
+        assert new != old
+        assert reg.resolve(old).label == "Start"
+        assert reg.resolve(old).superseded_by == new
+        assert reg.resolve(new).label == "Stop"
+        assert reg.current_ref(1) == new
+
+    def test_refs_are_never_reused(self):
+        reg = RefRegistry()
+        reg.register(object(), 1, "Button", "a")
+        reg.register(object(), 2, "Button", "b")
+        reg.mark_destroyed(1)
+        reg.new_generation()
+        ref = reg.register(object(), 3, "Button", "c")
+        assert ref == "@e3"
+
+    def test_resolve(self):
+        obj = object()
+        reg, refs = reg_with(obj)
+        entry = reg.resolve(refs[0])
+        assert entry.obj is obj
+        assert entry.generation == 1
+        assert entry.cls == "Button"
 
     def test_resolve_missing(self):
         reg = RefRegistry()
         assert reg.resolve("@e99") is None
 
-    def test_resolve_or_raise(self):
+    def test_mark_destroyed_tombstones_every_ref_of_the_item(self):
         reg = RefRegistry()
         obj = object()
-        ref = reg.register(obj)
-        assert reg.resolve_or_raise(ref) is obj
+        a = reg.register(obj, 1, "Button", "Start")
+        b = reg.register(obj, 1, "Button", "Stop")
+        assert reg.mark_destroyed(1) == 2
+        for ref in (a, b):
+            entry = reg.resolve(ref)
+            assert entry.destroyed and entry.obj is None
+        assert reg.current_ref(1) is None
+        assert reg.live() == 0
+        assert len(reg) == 2
 
-    def test_resolve_or_raise_missing(self):
+    def test_address_reuse_after_destruction_gets_a_fresh_ref(self):
         reg = RefRegistry()
-        try:
-            reg.resolve_or_raise("@e1")
-            assert False, "should have raised"
-        except ValueError as exc:
-            assert "@e1" in str(exc)
+        first = reg.register(object(), 1, "Button", "OK")
+        reg.mark_destroyed(1)
+        second = reg.register(object(), 1, "Button", "OK")
+        assert second != first
+        assert reg.resolve(first).destroyed
 
-    def test_clear(self):
+    def test_watch_once_per_live_key(self):
         reg = RefRegistry()
-        reg.register(object())
-        assert len(reg) == 1
-        gen_before = reg.generation
-        reg.clear()
-        assert len(reg) == 0
-        assert reg.generation == gen_before + 1
+        assert reg.watch(1) is True
+        assert reg.watch(1) is False
+        reg.mark_destroyed(1)
+        assert reg.watch(1) is True
 
-    def test_clear_resets_counter(self):
+    def test_generation(self):
         reg = RefRegistry()
-        reg.register(object())
-        reg.register(object())
-        reg.clear()
-        ref = reg.register(object())
-        assert ref == "@e1"  # counter reset
+        assert reg.generation == 0
+        assert reg.new_generation() == 1
+        assert reg.generation == 1
 
-    def test_bool_empty(self):
+    def test_bool_and_counts(self):
         reg = RefRegistry()
         assert not reg
-
-    def test_bool_nonempty(self):
-        reg = RefRegistry()
-        reg.register(object())
+        reg.register(object(), 1, "Button", None)
         assert reg
+        assert reg.issued() == 1
+        assert reg.live() == 1
 
-    def test_all_refs(self):
+    def test_describe(self):
         reg = RefRegistry()
-        o1, o2 = object(), object()
-        reg.register(o1)
-        reg.register(o2)
-        refs = reg.all_refs()
-        assert len(refs) == 2
-        assert refs["@e1"] is o1
-        assert refs["@e2"] is o2
+        ref = reg.register(object(), 1, "Button", "OK")
+        assert reg.resolve(ref).describe() == '@e1 [Button] "OK"'
+        ref2 = reg.register(object(), 2, "Slider", None)
+        assert reg.resolve(ref2).describe() == "@e2 [Slider] (no label)"

@@ -1,0 +1,476 @@
+"""End-to-end tests: the CLI driving tests/test_app.qml through the probe.
+
+Each test starts from ``resetState()`` in the QML app. Assertions on what the
+CLI reports come before assertions on app state, so that a run against an
+older probe fails on the behaviour under test.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+
+import pytest
+
+from conftest import App, raw_rpc
+
+REF_LINE = re.compile(r'(@e\d+) \[([\w.]+)\] "([^"]*)"(.*)$')
+
+
+@pytest.fixture(autouse=True)
+def reset(app: App) -> None:
+    app.eval("resetState()")
+
+
+def snapshot(app: App, *flags: str) -> str:
+    proc = app.cli("snapshot", *flags)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def ref_for(tree: str, label: str, cls: str | None = None) -> str:
+    """The single ref whose line shows exactly ``label`` (and ``cls``)."""
+    found = []
+    for line in tree.splitlines():
+        m = REF_LINE.search(line)
+        if m and m.group(3) == label and (cls is None or m.group(2) == cls):
+            found.append(m.group(1))
+    assert len(found) == 1, f"expected one ref for {label!r}, got {found}:\n{tree}"
+    return found[0]
+
+
+def line_for(tree: str, ref: str) -> str:
+    for line in tree.splitlines():
+        if line.strip().startswith(ref + " "):
+            return line
+    raise AssertionError(f"{ref} not in snapshot:\n{tree}")
+
+
+def click_point(stdout: str) -> tuple[int, int]:
+    m = re.search(r"at \((-?\d+),(-?\d+)\)", stdout)
+    assert m, stdout
+    return int(m.group(1)), int(m.group(2))
+
+
+# ---------------------------------------------------------------------------
+# 1. Off-window / clipped targets: scroll into view, or refuse
+# ---------------------------------------------------------------------------
+
+class TestEnsureVisible:
+    def test_ref_below_the_fold_is_scrolled_into_view_then_clicked(self, app: App):
+        tree = snapshot(app, "-i")
+        skip = ref_for(tree, "Skip")
+        proc = app.cli("click", skip)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith(f'clicked {skip} [Button] "Skip" at ('), proc.stdout
+        assert 'after scrolling ScrollView "formScroll" y 0->' in proc.stdout
+        x, y = click_point(proc.stdout)
+        assert 0 <= x < 800 and 0 <= y < 700
+        assert app.eval("skipClicks") == 1
+        assert app.eval("formScrollY()") > 0
+        assert "occurs outside target window" not in app.log()
+
+    def test_off_window_item_without_a_scroller_errors(self, app: App):
+        beyond = ref_for(snapshot(app, "-i"), "Beyond Window")
+        proc = app.cli("click", beyond)
+        assert proc.returncode == 1, proc.stdout
+        assert f'cannot make {beyond} [Button] "Beyond Window" visible' in proc.stderr
+        assert "outside the window" in proc.stderr
+        assert "Nothing was clicked" in proc.stderr
+        assert app.eval("beyondClicks") == 0
+
+    def test_item_clipped_by_non_scrollable_parent_errors_and_hits_nothing(self, app: App):
+        # Its centre lies over the "Load Later" button: a blind click there
+        # would press the wrong control.
+        clipped = ref_for(snapshot(app, "-i"), "Clipped Away")
+        proc = app.cli("click", clipped)
+        assert proc.returncode == 1, proc.stdout
+        assert "clipped away by [Item]" in proc.stderr
+        assert app.eval("clippedClicks") == 0
+        assert app.eval("loadLaterClicks") == 0
+
+    def test_list_delegate_below_the_fold_is_scrolled_into_view(self, app: App):
+        # Without scrolling, this row's centre sits over the clipped area
+        # and the buttons below the list.
+        tree = snapshot(app, "-i")
+        frances = ref_for(tree, "Frances Allen", cls="MouseArea")
+        assert "[offscreen]" in line_for(tree, frances)
+        proc = app.cli("click", frances)
+        assert proc.returncode == 0, proc.stderr
+        assert 'after scrolling ListView "patientList" y 0->' in proc.stdout
+        assert app.eval("lastPatient") == "Frances Allen"
+        assert app.eval("loadLaterClicks") == 0
+
+    def test_coordinates_outside_the_window_error(self, app: App):
+        proc = app.cli("click", "10", "5000")
+        assert proc.returncode == 1, proc.stdout
+        assert "outside the window (800x700)" in proc.stderr
+        resp = app.rpc("click_coord", x=-5, y=10)
+        assert "outside the window" in resp["error"]["message"]
+
+    def test_coordinates_inside_the_window_click(self, app: App):
+        tree = snapshot(app, "-i")
+        m = re.search(r'\[Button\] "Sign In" \((\d+),(\d+) (\d+)x(\d+)\)', tree)
+        assert m, tree
+        x = int(m.group(1)) + int(m.group(3)) // 2
+        y = int(m.group(2)) + int(m.group(4)) // 2
+        proc = app.cli("click", str(x), str(y))
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == f"clicked at ({x},{y})"
+        assert app.eval("signInClicks") == 1
+
+    def test_scroll_to_scrolls_without_clicking(self, app: App):
+        proc = app.cli("scroll-to", "--text", "Skip")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith('scrolled to @e'), proc.stdout
+        assert 'after scrolling ScrollView "formScroll" y 0->' in proc.stdout
+        assert app.eval("formScrollY()") > 0
+        assert app.eval("skipClicks") == 0
+        again = app.cli("scroll-to", "@skipButton")
+        assert again.returncode == 0, again.stderr
+        assert again.stdout.startswith('already visible: @skipButton [Button] "Skip"')
+
+    def test_scroll_to_unreachable_item_errors(self, app: App):
+        proc = app.cli("scroll-to", "--text", "Beyond Window")
+        assert proc.returncode == 1
+        assert "cannot make" in proc.stderr
+
+    def test_snapshot_marks_offscreen_and_clipped_items(self, app: App):
+        tree = snapshot(app, "-i")
+        assert "[offscreen]" in line_for(tree, ref_for(tree, "Skip"))
+        assert "[offscreen]" in line_for(tree, ref_for(tree, "Beyond Window"))
+        assert "[clipped]" in line_for(tree, ref_for(tree, "Katherine Johnson"))
+        sign_in = line_for(tree, ref_for(tree, "Sign In"))
+        assert "[offscreen]" not in sign_in and "[clipped]" not in sign_in
+
+    def test_modal_popup_blocks_clicks_behind_it(self, app: App):
+        sign_in = ref_for(snapshot(app, "-i"), "Sign In")
+        assert app.cli("click", "--text", "Open Dialog").returncode == 0
+        proc = app.cli("click", sign_in)
+        assert proc.returncode == 1, proc.stdout
+        assert 'behind the modal Popup "confirmDialog"' in proc.stderr
+        assert app.eval("signInClicks") == 0
+        inside = app.cli("click", "--text", "Close Dialog")
+        assert inside.returncode == 0, inside.stderr
+        assert app.eval("dialogClicks") == 1
+        assert app.cli("click", sign_in).returncode == 0
+        assert app.eval("signInClicks") == 1
+
+    def test_disabled_target_errors(self, app: App):
+        other = ref_for(snapshot(app, "-i"), "Other Action")
+        proc = app.cli("click", other)
+        assert proc.returncode == 1
+        assert "is disabled" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 2. Stale refs
+# ---------------------------------------------------------------------------
+
+class TestStaleRefs:
+    def test_ref_of_a_hidden_page_is_stale_not_clicked_through(self, app: App):
+        # "Keep Recording" switches to a page whose "Discard Recording"
+        # button sits exactly where "Keep Recording" was.
+        keep = ref_for(snapshot(app, "-i"), "Keep Recording")
+        first = app.cli("click", keep)
+        assert first.returncode == 0, first.stderr
+        second = app.cli("click", keep)
+        assert second.returncode == 1, second.stdout
+        assert f'stale ref {keep} [Button] "Keep Recording"' in second.stderr
+        assert "no longer visible" in second.stderr
+        assert "take a new snapshot" in second.stderr
+        assert app.eval("discardClicks") == 0
+        assert app.eval("keepClicks") == 1
+
+    def test_ref_whose_label_changed_is_stale(self, app: App):
+        toggle = ref_for(snapshot(app, "-i"), "Start Recording")
+        assert app.cli("click", toggle).returncode == 0
+        again = app.cli("click", toggle)
+        assert again.returncode == 1, again.stdout
+        assert f'stale ref {toggle} [Button] "Start Recording"' in again.stderr
+        assert 'its label is now "Stop Recording"' in again.stderr
+        assert app.eval("recordToggles") == 1
+
+    def test_ref_of_a_destroyed_item_is_stale(self, app: App):
+        transient = ref_for(snapshot(app, "-i"), "Transient Action")
+        app.eval("transientActive = false")
+        proc = app.cli("click", transient)
+        assert proc.returncode == 1, proc.stdout
+        assert f"stale ref {transient}" in proc.stderr
+        assert "was destroyed" in proc.stderr
+        for args in (("get", transient, "text"), ("press", "Enter", "--ref", transient)):
+            other = app.cli(*args)
+            assert other.returncode == 1 and "was destroyed" in other.stderr, args
+
+    def test_refs_are_stable_across_snapshots_and_never_reused(self, app: App):
+        tree1 = snapshot(app, "-i")
+        sign_in = ref_for(tree1, "Sign In")
+        toggle = ref_for(tree1, "Start Recording")
+        tree2 = snapshot(app, "-i")
+        assert ref_for(tree2, "Sign In") == sign_in
+        assert app.cli("click", toggle).returncode == 0
+        tree3 = snapshot(app, "-i")
+        stop = ref_for(tree3, "Stop Recording")
+        assert stop != toggle
+        assert int(stop[2:]) > max(int(r[2:]) for r in re.findall(r"@e\d+", tree1))
+        assert ref_for(tree3, "Sign In") == sign_in
+        assert app.cli("click", toggle).returncode == 1
+        assert app.cli("click", stop).returncode == 0
+        assert app.eval("recordToggles") == 2
+
+    def test_click_reports_what_it_acted_on(self, app: App):
+        sign_in = ref_for(snapshot(app, "-i"), "Sign In")
+        proc = app.cli("click", sign_in)
+        assert proc.returncode == 0, proc.stderr
+        assert re.fullmatch(rf'clicked {sign_in} \[Button\] "Sign In" at \(\d+,\d+\)\n',
+                            proc.stdout), proc.stdout
+
+    def test_filling_a_field_does_not_make_its_ref_stale(self, app: App):
+        user = ref_for(snapshot(app, "-i"), "Username")
+        fill = app.cli("fill", user, "admin")
+        assert fill.returncode == 0, fill.stderr
+        assert "(field content verified)" in fill.stdout
+        typed = app.cli("type", user, "!")
+        assert typed.returncode == 0, typed.stderr
+        assert app.cli("get", user, "text").stdout.strip() == "admin!"
+
+    def test_rpc_error_carries_a_kind(self, app: App):
+        keep = ref_for(snapshot(app, "-i"), "Keep Recording")
+        app.eval("recordPage = 1")
+        resp = app.rpc("click", ref=keep)
+        assert resp["error"]["data"]["kind"] == "stale_ref"
+
+
+# ---------------------------------------------------------------------------
+# 3. Click by visible text
+# ---------------------------------------------------------------------------
+
+class TestClickByText:
+    def test_exact_unique_match(self, app: App):
+        proc = app.cli("click", "--text", "Sign In")
+        assert proc.returncode == 0, proc.stderr
+        assert '[Button] "Sign In" (text match 1 of 1) at (' in proc.stdout
+        assert app.eval("signInClicks") == 1
+
+    def test_ambiguous_match_lists_candidates_and_clicks_nothing(self, app: App):
+        proc = app.cli("click", "--text", "Delete")
+        assert proc.returncode == 1
+        assert '2 visible items with text exactly "Delete"' in proc.stderr
+        assert '--nth 1: [Button] "Delete"' in proc.stderr
+        assert '--nth 2: [Button] "Delete"' in proc.stderr
+        assert app.eval("lastDeleted") == ""
+
+    def test_nth_picks_in_reading_order(self, app: App):
+        proc = app.cli("click", "--text", "Delete", "--nth", "2")
+        assert proc.returncode == 0, proc.stderr
+        assert "(text match 2 of 2)" in proc.stdout
+        assert app.eval("lastDeleted") == "second"
+        out_of_range = app.cli("click", "--text", "Delete", "--nth", "3")
+        assert out_of_range.returncode == 1
+        assert "--nth 3 is out of range" in out_of_range.stderr
+
+    def test_no_match_errors_with_near_misses(self, app: App):
+        proc = app.cli("click", "--text", "Grace")
+        assert proc.returncode == 1
+        assert 'no visible item with text exactly "Grace"' in proc.stderr
+        assert '"Grace Hopper"' in proc.stderr
+        assert app.eval("lastPatient") == ""
+
+    def test_contains_is_case_insensitive(self, app: App):
+        proc = app.cli("click", "--text", "frances", "--contains")
+        assert proc.returncode == 0, proc.stderr
+        assert app.eval("lastPatient") == "Frances Allen"
+
+    def test_reaches_non_interactive_label_in_a_delegate(self, app: App):
+        proc = app.cli("click", "--text", "Grace Hopper")
+        assert proc.returncode == 0, proc.stderr
+        assert '[Text] "Grace Hopper"' in proc.stdout
+        assert app.eval("lastPatient") == "Grace Hopper"
+
+    def test_text_below_the_fold_is_scrolled_into_view(self, app: App):
+        proc = app.cli("click", "--text", "Radia Perlman")
+        assert proc.returncode == 0, proc.stderr
+        assert "after scrolling ListView" in proc.stdout
+        assert app.eval("lastPatient") == "Radia Perlman"
+        assert app.eval("patientListY()") > 0
+
+    def test_text_click_never_shows_a_ref_issued_for_an_old_label(self, app: App):
+        toggle = ref_for(snapshot(app, "-i"), "Start Recording")
+        assert app.cli("click", toggle).returncode == 0
+        proc = app.cli("click", "--text", "Stop Recording")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith('clicked [Button] "Stop Recording" (text match 1 of 1)')
+        assert app.eval("recordToggles") == 2
+
+    def test_text_and_ref_are_mutually_exclusive(self, app: App):
+        proc = app.cli("click", "@e1", "--text", "Sign In")
+        assert proc.returncode == 1
+        assert "not both" in proc.stderr
+        nth_alone = app.cli("click", "@e1", "--nth", "1")
+        assert nth_alone.returncode == 1
+        assert "only apply with --text" in nth_alone.stderr
+
+
+# ---------------------------------------------------------------------------
+# 4. snapshot -i includes clickable delegates
+# ---------------------------------------------------------------------------
+
+class TestInteractiveSnapshot:
+    def test_mouse_area_delegates_get_refs_labelled_by_their_text(self, app: App):
+        tree = snapshot(app, "-i")
+        for name in ("Ada Lovelace", "Alan Turing", "Radia Perlman"):
+            ref = ref_for(tree, name, cls="MouseArea")
+            assert ref.startswith("@e")
+
+    def test_delegate_ref_click_hits_that_row(self, app: App):
+        alan = ref_for(snapshot(app, "-i"), "Alan Turing", cls="MouseArea")
+        proc = app.cli("click", alan)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith(f'clicked {alan} [MouseArea] "Alan Turing" at (')
+        assert app.eval("lastPatient") == "Alan Turing"
+
+    def test_tap_handler_delegates_get_refs(self, app: App):
+        tree = snapshot(app, "-i")
+        tap_two = ref_for(tree, "Tap Two", cls="Rectangle")
+        proc = app.cli("click", tap_two)
+        assert proc.returncode == 0, proc.stderr
+        assert app.eval("lastTapped") == "Tap Two"
+
+    def test_item_delegates_get_refs(self, app: App):
+        tree = snapshot(app, "-i")
+        beta = ref_for(tree, "Pick Beta", cls="ItemDelegate")
+        assert app.cli("click", beta).returncode == 0
+        assert app.eval("lastPicked") == "Pick Beta"
+
+    def test_composite_label_is_capped_visibly(self, app: App):
+        tree = snapshot(app, "-i")
+        label = "c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7 | ..."
+        card = ref_for(tree, label, cls="MouseArea")
+        assert app.cli("click", card).returncode == 0
+        assert app.eval("cardClicks") == 1
+
+    def test_text_fields_are_listed_and_passwords_not_leaked(self, app: App):
+        tree = snapshot(app, "-i")
+        password = ref_for(tree, "Password", cls="TextField")
+        assert app.cli("fill", password, "hunter2").returncode == 0
+        full = snapshot(app)
+        assert "hunter2" not in full
+        assert app.cli("get", password, "text").stdout.strip() == "hunter2"
+        assert ref_for(full, "Username", cls="TextField")
+
+    def test_snapshot_reports_no_read_errors(self, app: App):
+        resp = app.rpc("snapshot")
+        assert resp["result"]["errors"] == 0, resp["result"]["tree"]
+
+
+# ---------------------------------------------------------------------------
+# 5. RPC timeout
+# ---------------------------------------------------------------------------
+
+class TestTimeout:
+    def test_global_timeout_flag(self, app: App):
+        start = time.monotonic()
+        proc = app.cli("--timeout", "0.5", "eval", "blockFor(1500)")
+        elapsed = time.monotonic() - start
+        assert proc.returncode == 3, (proc.stdout, proc.stderr)
+        assert "did not answer 'eval' within 0.5s" in proc.stderr
+        assert elapsed < 1.4
+        # The app finishes the busy loop, then answers again.
+        assert app.cli("--timeout", "5", "eval", "1+1").stdout.strip() == "2"
+
+    def test_timeout_env_var(self, app: App):
+        proc = app.cli("eval", "blockFor(1000)", env={"QT_PILOT_TIMEOUT": "300ms"})
+        assert proc.returncode == 3, (proc.stdout, proc.stderr)
+        assert "within 0.3s" in proc.stderr
+
+    def test_timeout_after_the_subcommand(self, app: App):
+        proc = app.cli("eval", "blockFor(1000)", "--timeout", "0.3")
+        assert proc.returncode == 3, (proc.stdout, proc.stderr)
+
+    def test_flag_overrides_env(self, app: App):
+        proc = app.cli("--timeout", "5", "eval", "blockFor(500)",
+                       env={"QT_PILOT_TIMEOUT": "100ms"})
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "500"
+
+    def test_invalid_env_value_is_an_error(self, app: App):
+        proc = app.cli("status", env={"QT_PILOT_TIMEOUT": "soon"})
+        assert proc.returncode == 1
+        assert "QT_PILOT_TIMEOUT" in proc.stderr
+
+    def test_wait_longer_than_the_rpc_timeout(self, app: App):
+        proc = app.cli("--timeout", "0.3", "wait", "800")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "ok (800ms)"
+
+
+# ---------------------------------------------------------------------------
+# 6. wait --text / --gone
+# ---------------------------------------------------------------------------
+
+class TestWait:
+    def test_wait_for_text_to_appear(self, app: App):
+        assert app.cli("click", "--text", "Load Later").returncode == 0
+        proc = app.cli("wait", "--text", "Loaded!", "--timeout", "3s")
+        assert proc.returncode == 0, proc.stderr
+        assert re.fullmatch(r'ok \(\d+ms\): 1 visible match\(es\) for "Loaded!"\n', proc.stdout)
+
+    def test_wait_for_text_to_disappear(self, app: App):
+        assert app.cli("click", "--text", "Finish Saving").returncode == 0
+        proc = app.cli("wait", "--text", "Saving...", "--gone", "--timeout", "3s")
+        assert proc.returncode == 0, proc.stderr
+        assert 'no visible item with text "Saving..."' in proc.stdout
+
+    def test_wait_for_text_times_out_visibly(self, app: App):
+        proc = app.cli("wait", "--text", "Loaded!", "--timeout", "200ms")
+        assert proc.returncode == 1
+        assert 'Timed out after 200ms waiting for text "Loaded!" to appear' in proc.stderr
+        gone = app.cli("wait", "--text", "Saving...", "--gone", "--timeout", "200")
+        assert gone.returncode == 1
+        assert "to disappear" in gone.stderr and '[Text] "Saving..."' in gone.stderr
+
+    def test_wait_ref_gone_and_stale(self, app: App):
+        transient = ref_for(snapshot(app, "-i"), "Transient Action")
+        app.eval("transientActive = false")
+        gone = app.cli("wait", transient, "--gone", "--timeout", "1s")
+        assert gone.returncode == 0, gone.stderr
+        start = time.monotonic()
+        appear = app.cli("wait", transient, "--timeout", "5s")
+        assert appear.returncode == 1
+        assert "was destroyed" in appear.stderr
+        assert time.monotonic() - start < 4  # fails at once, not at the timeout
+
+    def test_legacy_wait_forms_still_work(self, app: App):
+        assert app.cli("wait", "100").stdout.strip() == "ok (100ms)"
+        named = app.cli("wait", "@signInButton", "--timeout", "1000")
+        assert named.returncode == 0, named.stderr
+        assert named.stdout.startswith("ok (")
+
+
+# ---------------------------------------------------------------------------
+# Protocol compatibility
+# ---------------------------------------------------------------------------
+
+class TestProtocol:
+    def test_old_style_click_by_object_name(self, app: App):
+        resp = app.rpc("click", ref="@signInButton")
+        assert resp["result"]["ok"] is True
+        assert resp["result"]["cls"] == "Button"
+        assert app.eval("signInClicks") == 1
+
+    def test_malformed_request_gets_a_parse_error(self, app: App):
+        resp = raw_rpc(app.port, b"{not json\n")
+        assert resp["error"]["code"] == -32700
+
+    def test_eval_returns_the_bare_value(self, app: App):
+        assert app.rpc("eval", expression="40 + 2")["result"] == {"result": 42}
+        assert app.rpc("eval", expression="undefined")["result"] == {
+            "result": None, "undefined": True}
+
+    def test_annotated_screenshot_legend_flags_offscreen(self, app: App, tmp_path):
+        out = tmp_path / "shot.png"
+        proc = app.cli("screenshot", str(out), "--annotate")
+        assert proc.returncode == 0, proc.stderr
+        assert out.exists()
+        assert any("Beyond Window" in l and "offscreen: no badge drawn" in l
+                   for l in proc.stdout.splitlines())

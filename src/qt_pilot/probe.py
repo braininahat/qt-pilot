@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import tempfile
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
@@ -15,30 +18,52 @@ from PySide6.QtCore import (
     QRectF,
     Qt,
 )
-from PySide6.QtGui import QKeyEvent, QMouseEvent
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from shiboken6 import isValid
 
+from qt_pilot import locate
+from qt_pilot.locate import (
+    AmbiguousError,
+    BlockedError,
+    Desc,
+    DisabledError,
+    NoMatchError,
+    NotVisibleError,
+    StaleRefError,
+    TargetError,
+)
 from qt_pilot.registry import RefRegistry
 
 log = logging.getLogger(__name__)
 
-# Qt Quick Controls types that accept user interaction.
-_INTERACTIVE_SUFFIXES = frozenset({
-    "Button", "TextField", "TextInput", "TextArea",
-    "ComboBox", "CheckBox", "Switch", "Slider",
-    "SpinBox", "RadioButton", "TabButton", "MenuItem",
-    "ScrollBar", "Dial", "RangeSlider", "Tumbler",
-})
-
-# QML properties that commonly hold user-visible text.
-_TEXT_PROPS = ("text", "placeholderText", "currentText", "displayText",
-               "title", "label", "description")
-
 DEFAULT_WAIT_TIMEOUT_MS = 5000
 WAIT_POLL_MS = 50
+_AUTO_REF = re.compile(r"^@e\d+$")
+
+
+@dataclass
+class Target:
+    """A resolved target: the item plus how it was asked for."""
+
+    item: QQuickItem
+    desc: Desc
+    ref: str | None               # the @ref it is known by, if any
+    match: dict | None = None     # {"index", "of", "folded"} for text targets
+
+    def summary(self) -> dict:
+        out: dict[str, Any] = {"ref": self.ref, "cls": self.desc.cls,
+                               "label": self.desc.text}
+        if self.match is not None:
+            out["match"] = self.match
+        return out
+
+    def describe(self) -> str:
+        head = f"{self.ref} " if self.ref else ""
+        text = f' "{self.desc.text}"' if self.desc.text else ""
+        return f"{head}[{self.desc.cls}]{text}"
 
 
 class Probe(QObject):
@@ -49,7 +74,8 @@ class Probe(QObject):
         self._engine = engine
         self._registry = RefRegistry()
         self._shot_counter = 0
-        self._ref_info: list[tuple[str, str, str | None, QRectF]] = []
+        # (ref, display_cls, text, scene_rect, visible_rect) of the last snapshot
+        self._ref_info: list[tuple[str, str, str | None, QRectF, QRectF]] = []
         self.__window: QQuickWindow | None = None
 
     # ------------------------------------------------------------------
@@ -76,33 +102,12 @@ class Probe(QObject):
         """Force re-acquisition on next access."""
         self.__window = None
 
-    @staticmethod
-    def _display_cls(item: QQuickItem) -> str:
-        cls = item.metaObject().className()
-        # Strip QML type suffix: "LoginPage_QMLTYPE_42" → "LoginPage"
-        name = cls.split("_QMLTYPE_")[0]
-        # Strip C++ namespace: "QQuick::Button" → "Button"
-        return name.rsplit("::", 1)[-1]
-
-    @staticmethod
-    def _is_interactive(display_cls: str) -> bool:
-        return any(display_cls.endswith(s) for s in _INTERACTIVE_SUFFIXES)
-
-    @staticmethod
-    def _read_text(item: QQuickItem) -> str | None:
-        for prop in _TEXT_PROPS:
-            try:
-                val = item.property(prop)
-            except RuntimeError:
-                continue
-            if val and isinstance(val, str) and val.strip():
-                return val.strip()
-        return None
-
-    @staticmethod
-    def _scene_rect(item: QQuickItem) -> QRectF:
-        top_left = item.mapToScene(QPointF(0, 0))
-        return QRectF(top_left.x(), top_left.y(), item.width(), item.height())
+    def _get_window(self) -> QQuickWindow:
+        try:
+            return self._window
+        except RuntimeError:
+            self._invalidate_window()
+            return self._window
 
     def _send_key(self, window: QQuickWindow, key: int,
                   modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
@@ -117,7 +122,11 @@ class Probe(QObject):
     # ------------------------------------------------------------------
 
     def snapshot(self, interactive_only: bool = False) -> dict:
-        """Walk QML visual tree, assign refs, return text snapshot."""
+        """Walk the QML visual tree, assign refs, return a text snapshot.
+
+        Refs are persistent: an unchanged item keeps its ref across
+        snapshots, and a ref is never reused for another item or label.
+        """
         try:
             return self._snapshot_impl(interactive_only)
         except RuntimeError:
@@ -127,7 +136,7 @@ class Probe(QObject):
     def _snapshot_impl(self, interactive_only: bool) -> dict:
         window = self._window
         content = window.contentItem()
-        self._registry.clear()
+        generation = self._registry.new_generation()
         self._ref_info.clear()
         lines: list[str] = []
 
@@ -138,60 +147,78 @@ class Probe(QObject):
         header_parts.append(f"[window: {window.width()}x{window.height()}]")
         lines.append(" ".join(header_parts))
 
-        self._walk_item(content, 0, interactive_only, lines)
+        window_rect = QRectF(0, 0, window.width(), window.height())
+        errors: list[str] = []
+        self._walk_item(content, 0, interactive_only, lines, window_rect, errors)
+        if errors:
+            lines.append(f"[{len(errors)} item(s) could not be read: see the "
+                         f"[error] lines above]")
 
-        return {"tree": "\n".join(lines), "generation": self._registry.generation}
+        return {"tree": "\n".join(lines), "generation": generation,
+                "errors": len(errors)}
 
-    def _walk_item(self, item: QQuickItem, depth: int,
-                   interactive_only: bool, lines: list[str]) -> None:
-        if not isValid(item):
+    def _register(self, item: QQuickItem, desc: Desc) -> str:
+        key = locate.item_key(item)
+        ref = self._registry.register(item, key, desc.cls, desc.label)
+        if self._registry.watch(key):
+            item.destroyed.connect(lambda *_a, k=key: self._registry.mark_destroyed(k))
+        return ref
+
+    def _walk_item(self, item: QQuickItem, depth: int, interactive_only: bool,
+                   lines: list[str], clip: QRectF, errors: list[str]) -> None:
+        # The walk runs on the GUI thread without processing events, so
+        # nothing can be deleted under it: a failure here is a real problem
+        # reading the item, and it is reported rather than skipped.
+        if not locate.is_shown(item):
             return
-        try:
-            if not item.isVisible() or item.width() <= 0 or item.height() <= 0:
-                return
-        except RuntimeError:
-            return  # C++ object deleted
 
+        indent = "  " * depth
         try:
-            display_cls = self._display_cls(item)
-            is_interactive = self._is_interactive(display_cls)
-            text = self._read_text(item)
-            scene_rect = self._scene_rect(item)
-        except RuntimeError:
+            desc = locate.describe(item)
+            scene_rect = locate.scene_rect(item)
+        except Exception as exc:  # noqa: BLE001 - reported, walk continues
+            cls = item.metaObject().className()
+            errors.append(cls)
+            log.warning("qt-pilot: cannot read %s: %s", cls, exc)
+            lines.append(f"{indent}[{cls}] [error: cannot read item: {exc}]")
+            for child in item.childItems():
+                self._walk_item(child, depth + 1, interactive_only, lines, clip, errors)
             return
+        vis = scene_rect.intersected(clip)
+        if vis.isEmpty():
+            where = "[offscreen]"
+        elif vis != scene_rect:
+            where = "[clipped]"
+        else:
+            where = None
 
-        if is_interactive:
-            ref = self._registry.register(item)
-            indent = "  " * depth
-            parts = [f"{indent}{ref} [{display_cls}]"]
-            if text:
-                parts.append(f'"{text}"')
+        if desc.kind is not None:
+            ref = self._register(item, desc)
+            parts = [f"{indent}{ref} [{desc.cls}]"]
+            if desc.text:
+                parts.append(f'"{desc.text}"')
             parts.append(
                 f"({int(scene_rect.x())},{int(scene_rect.y())} "
                 f"{int(scene_rect.width())}x{int(scene_rect.height())})"
             )
             if not item.isEnabled():
                 parts.append("[disabled]")
-            checked = item.property("checked")
-            if checked:
+            if item.property("checked"):
                 parts.append("[checked]")
             if item.hasActiveFocus():
                 parts.append("[focused]")
+            if where:
+                parts.append(where)
             lines.append(" ".join(parts))
-            self._ref_info.append((ref, display_cls, text, scene_rect))
-        elif not interactive_only and text:
-            indent = "  " * depth
-            lines.append(
-                f'{indent}[{display_cls}] "{text}" '
-                f'({int(scene_rect.x())},{int(scene_rect.y())})'
-            )
+            self._ref_info.append((ref, desc.cls, desc.text, scene_rect, vis))
+        elif not interactive_only and desc.text:
+            line = (f'{indent}[{desc.cls}] "{desc.text}" '
+                    f'({int(scene_rect.x())},{int(scene_rect.y())})')
+            lines.append(f"{line} {where}" if where else line)
 
-        try:
-            children = item.childItems()
-        except RuntimeError:
-            return
-        for child in children:
-            self._walk_item(child, depth + 1, interactive_only, lines)
+        child_clip = clip.intersected(scene_rect) if locate.clips_children(item) else clip
+        for child in item.childItems():
+            self._walk_item(child, depth + 1, interactive_only, lines, child_clip, errors)
 
     # ------------------------------------------------------------------
     # Screenshot
@@ -210,23 +237,34 @@ class Probe(QObject):
         if image.isNull():
             raise RuntimeError("grabWindow() returned null image")
 
+        legend: list[str] = []
         if annotate:
-            # Ensure we have refs
-            if not self._registry:
-                self.snapshot(interactive_only=True)
+            # Fresh refs so badges match what is on screen now (refs are
+            # persistent, so this does not renumber anything).
+            self.snapshot(interactive_only=True)
             from qt_pilot.annotate import annotate_image
-            image = annotate_image(image, self._ref_info)
+            badges = []
+            for i, (ref, cls, text, _rect, vis) in enumerate(self._ref_info, 1):
+                line = f"[{i}] {ref} {cls}" + (f' "{text}"' if text else "")
+                if vis.isEmpty():
+                    line += " (offscreen: no badge drawn)"
+                else:
+                    badges.append((i, vis))
+                legend.append(line)
+            image = annotate_image(image, badges)
 
         if not path:
-            os.makedirs("/tmp/qt-pilot", exist_ok=True)
+            shot_dir = os.path.join(tempfile.gettempdir(), "qt-pilot")
+            os.makedirs(shot_dir, exist_ok=True)
             self._shot_counter += 1
-            path = f"/tmp/qt-pilot/screenshot-{self._shot_counter:03d}.png"
+            path = os.path.join(shot_dir, f"screenshot-{self._shot_counter:03d}.png")
         else:
             parent_dir = os.path.dirname(os.path.abspath(path))
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
 
-        image.save(path)
+        if not image.save(path):
+            raise RuntimeError(f"could not write screenshot to {path}")
 
         result: dict[str, Any] = {
             "path": path,
@@ -234,54 +272,65 @@ class Probe(QObject):
             "height": image.height(),
         }
         if annotate:
-            result["legend"] = [
-                f"[{i}] {ref} {cls}" + (f' "{text}"' if text else "")
-                for i, (ref, cls, text, _) in enumerate(self._ref_info, 1)
-            ]
+            result["legend"] = legend
         return result
 
     # ------------------------------------------------------------------
-    # Ref resolution — registry (@e1) + objectName (@signInButton) lookup
+    # Target resolution — @eN refs, @objectName, visible text
     # ------------------------------------------------------------------
 
-    def _resolve_ref(self, ref: str) -> QQuickItem:
-        """Resolve a ref to a QQuickItem.
+    def _resolve_ref(self, ref: str, require_shown: bool = True) -> Target:
+        """Resolve a ref to its item, refusing stale refs.
 
-        Tries the snapshot registry first (auto-generated refs like @e1, @e2).
-        Falls back to walking the QML tree for visible items where
-        `objectName` matches the ref. Raises ValueError if neither matches.
+        ``@eN`` refs come from snapshots and are bound to the item *and* its
+        label at the time: if the item was destroyed, is no longer visible
+        (when ``require_shown``), or its label changed, this raises
+        StaleRefError instead of acting on whatever is there now. Anything
+        else (``@signInButton``) is looked up by objectName among visible
+        items.
         """
-        obj = self._registry.resolve(ref)
-        if obj is not None and isValid(obj):
-            if not isinstance(obj, QQuickItem):
-                raise ValueError(f"Ref {ref} is not a QQuickItem")
-            return obj
-
-        if not ref.startswith("@"):
+        if not isinstance(ref, str) or not ref.startswith("@"):
             raise ValueError(f"Ref must start with '@', got {ref!r}")
+        entry = self._registry.resolve(ref)
+        if entry is not None:
+            origin = f"{entry.describe()} (from snapshot {entry.generation})"
+            obj = entry.obj
+            if entry.destroyed or obj is None or not isValid(obj):
+                raise StaleRefError(
+                    f"stale ref {origin}: the item was destroyed — take a new snapshot")
+            item: QQuickItem = obj  # type: ignore[assignment]
+            if require_shown and not locate.is_shown(item):
+                raise StaleRefError(
+                    f"stale ref {origin}: the item is no longer visible — "
+                    f"take a new snapshot")
+            desc = locate.describe(item)
+            if desc.cls != entry.cls or desc.label != entry.label:
+                now = f'"{desc.label}"' if desc.label else "(no label)"
+                raise StaleRefError(
+                    f"stale ref {origin}: its label is now {now} — "
+                    f"take a new snapshot")
+            return Target(item=item, desc=desc, ref=ref)
+
         name = ref[1:]
         if not name:
             raise ValueError(f"Empty ref {ref!r}")
-
         found = self._find_by_object_name(name)
         if found is not None:
-            return found
+            return Target(item=found, desc=locate.describe(found), ref=ref)
 
+        hint = ("@eN refs are issued by `qt-pilot snapshot` and are never "
+                "reused; this one was never issued"
+                if _AUTO_REF.match(ref) else
+                "no visible QML item has this objectName")
         raise ValueError(
-            f"Ref {ref} not found — not in current registry "
-            f"(generation {self._registry.generation}) "
-            f"and no visible QML item with objectName={name!r}. "
-            f"Run `qt-pilot snapshot` to refresh @eN refs, or set "
-            f"objectName on the QML element."
+            f"Ref {ref} not found — {hint}. Run `qt-pilot snapshot` for refs, "
+            f"use --text to target by visible text, or set objectName on the "
+            f"QML element."
         )
 
     def _find_by_object_name(self, name: str) -> QQuickItem | None:
         """Return the first visible QQuickItem with matching objectName, or None."""
-        try:
-            window = self._window
-        except RuntimeError:
-            self._invalidate_window()
-            window = self._window
+        window = self._get_window()
         found: list[QQuickItem] = []
         self._walk_for_object_name(window.contentItem(), name, found)
         return found[0] if found else None
@@ -292,7 +341,7 @@ class Probe(QObject):
             return
         try:
             if item.objectName() == name:
-                if item.isVisible() and item.width() > 0 and item.height() > 0:
+                if locate.is_shown(item):
                     found.append(item)
                     return
             children = item.childItems()
@@ -303,52 +352,200 @@ class Probe(QObject):
                 return
             self._walk_for_object_name(child, name, found)
 
+    def _live_ref(self, item: QQuickItem, desc: Desc) -> str | None:
+        """The ref that currently names ``item`` *as it is now*, if any."""
+        ref = self._registry.current_ref(locate.item_key(item))
+        if ref is None:
+            return None
+        entry = self._registry.resolve(ref)
+        if entry is None or entry.label != desc.label or entry.cls != desc.cls:
+            return None  # issued for an earlier label: not this element any more
+        return ref
+
+    def _text_matches(self, text: str, contains: bool) -> tuple[list[locate.TextMatch], int]:
+        window = self._get_window()
+        return locate.find_text(window.contentItem(), text, contains)
+
+    def _candidate_line(self, index: int, m: locate.TextMatch) -> str:
+        ref = self._live_ref(m.item, m.desc)
+        vis, _ = locate.visible_rect(m.item)
+        flags = []
+        if ref:
+            flags.append(ref)
+        if m.desc.kind is None:
+            flags.append("not clickable itself")
+        if not m.item.isEnabled():
+            flags.append("disabled")
+        if vis.isEmpty():
+            flags.append("offscreen")
+        extra = f" ({', '.join(flags)})" if flags else ""
+        r = m.rect
+        return (f'  --nth {index}: [{m.desc.cls}] "{m.text}" at '
+                f"({int(r.x())},{int(r.y())} {int(r.width())}x{int(r.height())}){extra}")
+
+    def _resolve_text(self, text: str, nth: int | None, contains: bool) -> Target:
+        if not text or not text.strip():
+            raise ValueError("--text needs a non-empty string")
+        matches, folded = self._text_matches(text, contains)
+        how = "containing" if contains else "with text exactly"
+        if not matches:
+            near, _ = (self._text_matches(text, True) if not contains else ([], 0))
+            msg = f'no visible item {how} "{text}"'
+            if near:
+                msg += ("; items containing it (use --contains, or the exact text):\n"
+                        + "\n".join(self._candidate_line(i, m) for i, m in enumerate(near[:10], 1)))
+            else:
+                msg += (" (ListView delegates outside the viewport may not exist "
+                        "yet: scroll the list first)")
+            raise NoMatchError(msg)
+        listing = "\n".join(self._candidate_line(i, m) for i, m in enumerate(matches, 1))
+        if nth is None:
+            if len(matches) > 1:
+                raise AmbiguousError(
+                    f'{len(matches)} visible items {how} "{text}" — pick one with '
+                    f"--nth N (reading order: top-to-bottom, left-to-right):\n{listing}")
+            index = 1
+        else:
+            if not 1 <= nth <= len(matches):
+                raise AmbiguousError(
+                    f"--nth {nth} is out of range: {len(matches)} visible item(s) "
+                    f'{how} "{text}":\n{listing}')
+            index = nth
+        m = matches[index - 1]
+        ref = self._live_ref(m.item, m.desc)
+        return Target(item=m.item, desc=m.desc, ref=ref,
+                      match={"index": index, "of": len(matches), "folded": folded})
+
+    def _target(self, ref: str | None, text: str | None, nth: int | None,
+                contains: bool) -> Target:
+        if (ref is None) == (text is None):
+            raise ValueError("give exactly one of ref or text")
+        if ref is not None:
+            if nth is not None or contains:
+                raise ValueError("nth/contains only apply to text targets")
+            return self._resolve_ref(ref)
+        return self._resolve_text(text, nth, contains)  # type: ignore[arg-type]
+
+    # ------------------------------------------------------------------
+    # Pointer targeting: ensure-visible, modal check, click point
+    # ------------------------------------------------------------------
+
+    def _bring_into_view(self, target: Target) -> dict:
+        """Scroll ``target`` into view and return where it can be clicked.
+
+        Raises NotVisibleError if no part of it can be brought inside the
+        window (and every clipping ancestor), BlockedError if a modal popup
+        would swallow the click. Never returns a point outside the window.
+        """
+        item = target.item
+        if item.window() is None:
+            raise NotVisibleError(f"{target.describe()} is not in a window")
+        scrolled = locate.ensure_visible(item)
+        vis, culprit = locate.visible_rect(item)
+        if vis.width() < 1 or vis.height() < 1:
+            r = locate.scene_rect(item)
+            window = item.window()
+            where = (f"its scene rect is ({int(r.x())},{int(r.y())} "
+                     f"{int(r.width())}x{int(r.height())}) and the window is "
+                     f"{window.width()}x{window.height()}")
+            if culprit is not None:
+                c = locate.scene_rect(culprit)
+                why = (f"it is clipped away by [{locate.display_cls(culprit)}] at "
+                       f"({int(c.x())},{int(c.y())} {int(c.width())}x{int(c.height())})")
+            else:
+                why = "it lies outside the window"
+            tried = ("; scrolling " + ", ".join(
+                f"{s.flickable} {s.axis} {s.start:.0f}->{s.end:.0f}" for s in scrolled)
+                + " did not help") if scrolled else "; no scrollable ancestor can bring it in"
+            raise NotVisibleError(
+                f"cannot make {target.describe()} visible: {why}; {where}{tried}. "
+                f"Nothing was clicked.")
+        blocker = locate.blocking_popup(item)
+        if blocker is not None:
+            raise BlockedError(
+                f"{target.describe()} is behind the modal {locate.popup_name(blocker)}; "
+                f"a click would land on the popup. Nothing was clicked.")
+        x = int(vis.x() + vis.width() / 2)
+        y = int(vis.y() + vis.height() / 2)
+        full = locate.scene_rect(item)
+        return {
+            "x": x, "y": y,
+            "visible_rect": [int(vis.x()), int(vis.y()), int(vis.width()), int(vis.height())],
+            "clipped": vis != full,
+            "scrolled": [s.as_dict() for s in scrolled],
+        }
+
+    def _check_enabled(self, target: Target, action: str) -> None:
+        if not target.item.isEnabled():
+            raise DisabledError(
+                f"{target.describe()} is disabled; a {action} would be ignored. "
+                f"Nothing was done.")
+
+    def _click_item(self, target: Target, action: str = "click") -> dict:
+        self._check_enabled(target, action)
+        where = self._bring_into_view(target)
+        window = target.item.window()
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier,
+                         QPoint(where["x"], where["y"]))
+        QApplication.processEvents()
+        return where
+
     # ------------------------------------------------------------------
     # Interaction
     # ------------------------------------------------------------------
 
-    def click(self, ref: str) -> dict:
-        """Click the center of an element (by @eN ref or @objectName)."""
-        item = self._resolve_ref(ref)
-        window = item.window()
-        if window is None:
-            raise RuntimeError(f"Item for {ref} has no window")
+    def click(self, ref: str | None = None, text: str | None = None,
+              nth: int | None = None, contains: bool = False) -> dict:
+        """Click an element (by @eN ref, @objectName, or visible text).
 
-        center = QPointF(item.width() / 2, item.height() / 2)
-        scene_pos = item.mapToScene(center)
+        The element is scrolled into view first; if it cannot be made
+        visible, or a modal popup covers it, or it is disabled, this raises
+        and nothing is clicked.
+        """
+        target = self._target(ref, text, nth, contains)
+        where = self._click_item(target)
+        return {"ok": True, "action": "click", **target.summary(), **where}
 
-        QTest.mouseClick(window, Qt.MouseButton.LeftButton,
-                         Qt.KeyboardModifier.NoModifier,
-                         scene_pos.toPoint())
-        QApplication.processEvents()
-        return {"ok": True}
+    def scroll_to(self, ref: str | None = None, text: str | None = None,
+                  nth: int | None = None, contains: bool = False) -> dict:
+        """Scroll an element into view without clicking it."""
+        target = self._target(ref, text, nth, contains)
+        where = self._bring_into_view(target)
+        return {"ok": True, "action": "scroll_to", **target.summary(), **where}
 
     def click_coord(self, x: int, y: int) -> dict:
         """Click at window-relative coordinates (x, y).
 
-        Fallback for elements that have no @eN ref (custom-drawn cards,
-        Rectangle+MouseArea widgets, canvas areas).
+        Fallback for elements that have no @eN ref and no text. Coordinates
+        outside the window are refused: Qt would drop the event.
         """
-        try:
-            window = self._window
-        except RuntimeError:
-            self._invalidate_window()
-            window = self._window
-        point = QPoint(int(x), int(y))
+        window = self._get_window()
+        x, y = int(x), int(y)
+        if not (0 <= x < window.width() and 0 <= y < window.height()):
+            raise NotVisibleError(
+                f"({x},{y}) is outside the window ({window.width()}x{window.height()}); "
+                f"nothing was clicked")
         QTest.mouseClick(window, Qt.MouseButton.LeftButton,
-                         Qt.KeyboardModifier.NoModifier, point)
+                         Qt.KeyboardModifier.NoModifier, QPoint(x, y))
         QApplication.processEvents()
-        return {"ok": True}
+        return {"ok": True, "action": "click", "x": x, "y": y}
+
+    def _type_chars(self, window: QQuickWindow, text: str) -> None:
+        for char in text:
+            press = QKeyEvent(QEvent.Type.KeyPress, 0,
+                              Qt.KeyboardModifier.NoModifier, char)
+            release = QKeyEvent(QEvent.Type.KeyRelease, 0,
+                                Qt.KeyboardModifier.NoModifier, char)
+            QApplication.sendEvent(window, press)
+            QApplication.sendEvent(window, release)
 
     def fill(self, ref: str, text: str) -> dict:
-        """Clear field and type text."""
-        item = self._resolve_ref(ref)
+        """Clear the field and type text, then check the field holds it."""
+        target = self._resolve_ref(ref)
+        item = target.item
+        where = self._click_item(target, "fill")
         window = item.window()
-        if window is None:
-            raise RuntimeError(f"Item for {ref} has no window")
-
-        # Click to focus
-        self.click(ref)
         item.forceActiveFocus()
         QApplication.processEvents()
 
@@ -357,54 +554,54 @@ class Probe(QObject):
         self._send_key(window, Qt.Key.Key_Delete)
         QApplication.processEvents()
 
-        # Type each character
-        for char in text:
-            press = QKeyEvent(QEvent.Type.KeyPress, 0,
-                              Qt.KeyboardModifier.NoModifier, char)
-            release = QKeyEvent(QEvent.Type.KeyRelease, 0,
-                                Qt.KeyboardModifier.NoModifier, char)
-            QApplication.sendEvent(window, press)
-            QApplication.sendEvent(window, release)
-
+        self._type_chars(window, text)
         QApplication.processEvents()
-        return {"ok": True}
+
+        result = {"ok": True, "action": "fill", **target.summary(), **where,
+                  "verified": False}
+        if locate.is_text_input(item):
+            actual = item.property("text")
+            if actual != text:
+                if locate.is_masked(item):
+                    detail = (f"it holds {len(actual or '')} characters, "
+                              f"expected {len(text)}")
+                else:
+                    detail = f"it holds {actual!r}, expected {text!r}"
+                raise TargetError(
+                    f"fill {target.describe()}: after typing, {detail} "
+                    f"(read-only, validator, inputMask or maxLength?)")
+            result["verified"] = True
+        return result
 
     def type_text(self, ref: str, text: str) -> dict:
         """Type text without clearing first."""
-        item = self._resolve_ref(ref)
+        target = self._resolve_ref(ref)
+        item = target.item
+        where = self._click_item(target, "type")
         window = item.window()
-        if window is None:
-            raise RuntimeError(f"Item for {ref} has no window")
-
-        # Click to focus
-        self.click(ref)
         item.forceActiveFocus()
         QApplication.processEvents()
 
-        for char in text:
-            press = QKeyEvent(QEvent.Type.KeyPress, 0,
-                              Qt.KeyboardModifier.NoModifier, char)
-            release = QKeyEvent(QEvent.Type.KeyRelease, 0,
-                                Qt.KeyboardModifier.NoModifier, char)
-            QApplication.sendEvent(window, press)
-            QApplication.sendEvent(window, release)
-
+        self._type_chars(window, text)
         QApplication.processEvents()
-        return {"ok": True}
+        return {"ok": True, "action": "type", **target.summary(), **where}
 
     def press(self, key: str, ref: str | None = None) -> dict:
         """Press a key (e.g., 'Enter', 'Tab', 'Escape', 'Ctrl+A')."""
+        result: dict[str, Any] = {"ok": True, "action": "press", "key": key}
         if ref:
-            item = self._resolve_ref(ref)
-            window = item.window()
-            item.forceActiveFocus()
+            target = self._resolve_ref(ref)
+            self._check_enabled(target, "key press")
+            window = target.item.window()
+            target.item.forceActiveFocus()
+            result.update(target.summary())
         else:
             window = self._window
 
         qt_key, qt_mods, text = _parse_key(key)
         self._send_key(window, qt_key, qt_mods, text)
         QApplication.processEvents()
-        return {"ok": True}
+        return result
 
     def scroll(self, direction: str = "down", amount: int = 300) -> dict:
         """Scroll the window."""
@@ -421,7 +618,6 @@ class Probe(QObject):
         if direction in ("left", "right"):
             dy = 0
 
-        from PySide6.QtCore import QPoint
         event = QWheelEvent(
             center, global_center,
             QPoint(0, 0),       # pixelDelta
@@ -452,15 +648,18 @@ class Probe(QObject):
             root = self._window
             ctx = self._engine.rootContext()
             expr = QQmlExpression(ctx, root, expression)
-        result = expr.evaluate()
+        # PySide returns (value, valueIsUndefined), not the bare value.
+        value, undefined = expr.evaluate()
         if expr.hasError():
             return {"error": expr.error().toString()}
-        return {"result": _json_safe(result)}
+        if undefined:
+            return {"result": None, "undefined": True}
+        return {"result": _json_safe(value)}
 
     def get_property(self, ref: str, prop: str) -> dict:
-        """Read a property from a ref'd QML item."""
-        item = self._resolve_ref(ref)
-        val = item.property(prop)
+        """Read a property from a ref'd QML item (hidden items allowed)."""
+        target = self._resolve_ref(ref, require_shown=False)
+        val = target.item.property(prop)
         return {"value": _json_safe(val)}
 
     def get_context_property(self, path: str) -> dict:
@@ -481,38 +680,78 @@ class Probe(QObject):
     # Wait
     # ------------------------------------------------------------------
 
+    def _pump(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while True:
+            QApplication.processEvents()
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
+
     def wait(self, ref: str | None = None, ms: int | None = None,
-             timeout: int = DEFAULT_WAIT_TIMEOUT_MS) -> dict:
-        """Wait for an element to appear or a fixed duration."""
+             timeout: int = DEFAULT_WAIT_TIMEOUT_MS, text: str | None = None,
+             gone: bool = False, contains: bool = False) -> dict:
+        """Wait for a duration, an element, or visible text.
+
+        * ``ms``: fixed wait.
+        * ``ref``: until the ref resolves to a visible item (``gone``: until
+          it no longer does — destroyed, hidden or relabelled). A stale
+          ``@eN`` ref can never come back, so waiting for it to appear fails
+          immediately.
+        * ``text``: until a visible item has that text (``gone``: until none
+          has). Exact match unless ``contains``.
+        """
+        given = [p for p in (ref, ms, text) if p is not None]
+        if len(given) != 1:
+            raise ValueError("Provide exactly one of ref, ms or text")
         if ms is not None:
-            # Fixed wait
-            deadline = time.monotonic() + ms / 1000.0
-            while time.monotonic() < deadline:
-                QApplication.processEvents()
-                time.sleep(0.01)
+            if gone:
+                raise ValueError("gone does not apply to a fixed wait")
+            self._pump(ms / 1000.0)
             return {"ok": True, "elapsed_ms": ms}
 
-        if ref is not None:
-            # Wait for element with matching ref to appear. Accepts @eN
-            # (registry) or @objectName (tree walk). Both are re-checked
-            # each tick after a fresh snapshot.
-            start = time.monotonic()
-            deadline = start + timeout / 1000.0
-            while time.monotonic() < deadline:
-                QApplication.processEvents()
-                self.snapshot(interactive_only=True)
-                try:
-                    self._resolve_ref(ref)
-                    elapsed = int((time.monotonic() - start) * 1000)
-                    return {"ok": True, "elapsed_ms": elapsed}
-                except ValueError:
-                    pass
-                time.sleep(WAIT_POLL_MS / 1000.0)
-            raise TimeoutError(
-                f"Timed out after {timeout}ms waiting for {ref}"
-            )
+        start = time.monotonic()
+        deadline = start + timeout / 1000.0
+        last_seen = ""
+        while True:
+            QApplication.processEvents()
+            if ref is not None:
+                done, last_seen = self._wait_ref_tick(ref, gone)
+            else:
+                matches, _ = self._text_matches(text, contains)  # type: ignore[arg-type]
+                done = (not matches) if gone else bool(matches)
+                last_seen = (f"{len(matches)} visible match(es): "
+                             + "; ".join(f'[{m.desc.cls}] "{m.text}"' for m in matches[:5])
+                             if matches else "no visible match")
+            if done:
+                elapsed = int((time.monotonic() - start) * 1000)
+                result: dict[str, Any] = {"ok": True, "elapsed_ms": elapsed}
+                if text is not None:
+                    result["matches"] = 0 if gone else len(matches)
+                return result
+            if time.monotonic() >= deadline:
+                if ref is not None:
+                    what = ref
+                elif contains:
+                    what = f'text containing "{text}"'
+                else:
+                    what = f'text "{text}"'
+                state = "to disappear" if gone else "to appear"
+                raise TimeoutError(
+                    f"Timed out after {timeout}ms waiting for {what} {state} "
+                    f"(last seen: {last_seen})")
+            time.sleep(WAIT_POLL_MS / 1000.0)
 
-        raise ValueError("Provide ref or ms")
+    def _wait_ref_tick(self, ref: str, gone: bool) -> tuple[bool, str]:
+        try:
+            target = self._resolve_ref(ref)
+        except StaleRefError as exc:
+            if gone:
+                return True, str(exc)
+            raise  # a stale @eN ref will never resolve again
+        except ValueError as exc:
+            return gone, str(exc)
+        return (not gone), f"{target.describe()} is visible"
 
     # ------------------------------------------------------------------
     # Status
@@ -520,11 +759,7 @@ class Probe(QObject):
 
     def status(self) -> dict:
         """Connection check and basic window info."""
-        try:
-            window = self._window
-        except RuntimeError:
-            self._invalidate_window()
-            window = self._window
+        window = self._get_window()
         return {
             "connected": True,
             "window_size": f"{window.width()}x{window.height()}",
