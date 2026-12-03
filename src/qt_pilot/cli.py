@@ -290,6 +290,10 @@ def cmd_get(args: argparse.Namespace) -> None:
     result = _call(args, "get", ref=args.ref, prop=args.prop)
     val = result.get("value")
     print(val if val is not None else "(null)")
+    if result.get("stale"):
+        print(f"note: {result.get('ref_was', args.ref)} no longer matches its snapshot "
+              f"({'; '.join(result['stale'])}); the value is read from the item as it "
+              f"is now", file=sys.stderr)
 
 
 def cmd_get_context(args: argparse.Namespace) -> None:

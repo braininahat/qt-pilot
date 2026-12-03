@@ -810,10 +810,28 @@ class Probe(QObject):
         return {"result": _json_safe(value)}
 
     def get_property(self, ref: str, prop: str) -> dict:
-        """Read a property from a ref'd QML item (hidden items allowed)."""
-        target = self._resolve_ref(ref, require_shown=False)
-        val = target.item.property(prop)
-        return {"value": _json_safe(val)}
+        """Read a property from a ref'd QML item.
+
+        Reading is not acting, so only a destroyed item is refused. A ref
+        that no longer matches its snapshot (hidden, relabelled, other row)
+        still reads the item as it is now; the result lists why under
+        ``stale`` so the caller knows. (Typical use: click a toggle, then
+        read its ``checked`` / ``text`` back.)
+        """
+        entry = self._registry.resolve(ref) if isinstance(ref, str) else None
+        if entry is None:
+            target = self._resolve_ref(ref, require_shown=False)
+            return {"value": _json_safe(target.item.property(prop))}
+        item, _desc, reasons = self._entry_problems(entry, require_shown=False)
+        if item is None:
+            raise StaleRefError(
+                f"stale ref {entry.describe()} (from snapshot {entry.generation}): "
+                f"the item was destroyed — take a new snapshot")
+        out: dict[str, Any] = {"value": _json_safe(item.property(prop))}
+        if reasons:
+            out["stale"] = reasons
+            out["ref_was"] = f"{entry.describe()} (from snapshot {entry.generation})"
+        return out
 
     def get_context_property(self, path: str) -> dict:
         """Read 'Service.property' or 'rootProp' from QML context."""

@@ -355,6 +355,26 @@ class TestStaleRefs:
             other = app.cli(*args)
             assert other.returncode == 1 and "was destroyed" in other.stderr, args
 
+    def test_get_reads_a_relabelled_ref_and_says_so(self, app: App):
+        # Reading is not acting: verifying a toggle by reading it back works,
+        # with a note that the ref no longer matches its snapshot.
+        toggle = ref_for(snapshot(app, "-i"), "Start Recording")
+        assert app.cli("click", toggle).returncode == 0
+        text = app.cli("get", toggle, "text")
+        assert text.returncode == 0, text.stderr
+        assert text.stdout == "Stop Recording\n"
+        assert f'note: {toggle} [Button] "Start Recording"' in text.stderr
+        assert 'its label is now "Stop Recording"' in text.stderr
+        enabled = app.cli("get", toggle, "enabled")
+        assert enabled.returncode == 0 and enabled.stdout == "True\n"
+        resp = app.rpc("get", ref=toggle, prop="text")
+        assert resp["result"]["value"] == "Stop Recording"
+        assert any("its label is now" in r for r in resp["result"]["stale"])
+        # A ref that still matches reads without a note.
+        user = ref_for(snapshot(app, "-i"), "Username")
+        plain = app.cli("get", user, "placeholderText")
+        assert plain.returncode == 0 and plain.stdout == "Username\n" and plain.stderr == ""
+
     def test_refs_are_stable_across_snapshots_and_never_reused(self, app: App):
         tree1 = snapshot(app, "-i")
         sign_in = ref_for(tree1, "Sign In")

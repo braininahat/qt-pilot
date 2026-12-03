@@ -141,6 +141,8 @@ qt-pilot get-context Auth.loggedIn
 qt-pilot get-context window.currentPage
 ```
 
+`get` is a read, not an action: it also works on a ref that went stale but whose item still exists (e.g. click a toggle, then `get @e7 text` to read its new label). It prints the value and a `note:` on stderr saying why the ref no longer matches its snapshot. Only a destroyed item is an error.
+
 ### Wait
 
 ```bash

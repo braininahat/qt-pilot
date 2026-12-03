@@ -72,7 +72,7 @@ request sees a consistent UI.
 | `press Key [--ref @ref]` | Press key (e.g., `Enter`, `Tab`, `Ctrl+A`) |
 | `scroll direction [amount]` | Wheel-scroll at the window centre |
 | `eval "expression"` | Evaluate QML/JS on root object |
-| `get @ref prop` | Read property from element |
+| `get @ref prop` | Read property from element (also through a stale-but-alive ref: the value is printed, a `note:` on stderr says why the ref no longer matches) |
 | `get-context Path.prop` | Read context property (service) |
 | `wait @ref \| ms \| --text T [--gone] [--timeout D]` | Wait for an element, visible text (or its disappearance), or a duration |
 | `status` | Connection and window info |
@@ -229,7 +229,9 @@ Methods: `snapshot`, `screenshot`, `click` (`ref` | `text` [+ `nth`, `contains`]
 target: `{"ok": true, "ref", "cls", "label", "x", "y", "visible_rect",
 "clipped", "scrolled": [{"flickable", "axis", "from", "to"}], "match",
 "received_by"}` (`received_by` — `{"ref", "cls", "label"}` — only when an item
-other than the target takes the click). Errors carry
+other than the target takes the click). `get` returns `{"value"}`, plus
+`"stale": [reasons]` and `"ref_was"` when the ref no longer matches its snapshot
+(only a destroyed item is an error). Errors carry
 `{"code": -32000, "message", "data": {"kind"}}` where `kind` is one of
 `stale_ref`, `not_visible`, `blocked`, `disabled`, `not_clickable`, `no_match`,
 `ambiguous`, `target`, or a Python exception name. Unparseable lines get a
