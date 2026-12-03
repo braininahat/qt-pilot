@@ -203,7 +203,7 @@ qt-pilot --port 9999 status                      # CLI side
 | Code | Meaning |
 |------|---------|
 | 0 | done |
-| 1 | the probe refused or failed the request — nothing was done (stale ref, not visible, disabled, blocked by a modal or covered by another item, nothing clickable there, ambiguous/no text match, `wait` timed out, `fill` did not take) |
+| 1 | the probe refused or failed the request — nothing was done (stale ref, not visible, disabled, blocked by a modal or covered by another item, nothing clickable there, ambiguous/no text match, `wait` timed out, `fill` did not take) — or a usage error |
 | 2 | cannot connect (app not running with `QT_PILOT=1`, wrong port) |
 | 3 | no answer within `--timeout` |
 

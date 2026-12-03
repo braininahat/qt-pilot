@@ -71,3 +71,38 @@ def test_usage_errors_fail_before_connecting(args, message):
     proc = _cli(*args)
     assert proc.returncode == 1, proc.stderr
     assert message in proc.stderr
+
+
+@pytest.mark.parametrize("args", [
+    ("--timeout", "0", "status"),
+    ("--timeout", "0ms", "snapshot", "-i"),
+    ("status", "--timeout", "0"),
+])
+def test_zero_rpc_timeout_is_a_usage_error_not_a_missing_probe(args):
+    proc = _cli(*args)
+    assert proc.returncode == 1, (proc.returncode, proc.stderr)
+    assert "must be greater than 0" in proc.stderr
+    assert "cannot connect" not in proc.stderr
+
+
+def test_zero_timeout_env_is_a_usage_error():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.run([sys.executable, "-m", "qt_pilot.cli", "--port", str(port), "status"],
+                          capture_output=True, text=True,
+                          env=_env({"QT_PILOT_TIMEOUT": "0"}))
+    assert proc.returncode == 1, proc.stderr
+    assert "QT_PILOT_TIMEOUT" in proc.stderr and "greater than 0" in proc.stderr
+
+
+def test_argparse_usage_errors_do_not_use_the_cannot_connect_exit_code():
+    for args in (("frobnicate",), ("--timeout", "soon", "status"), ("scroll", "sideways")):
+        proc = _cli(*args)
+        assert proc.returncode == 1, (args, proc.returncode, proc.stderr)
+        assert "usage:" in proc.stderr
+
+
+def test_wait_timeout_zero_is_still_allowed():
+    args = build_parser().parse_args(["wait", "--text", "x", "--timeout", "0"])
+    assert args.timeout == 0

@@ -84,11 +84,11 @@ Global options (before the subcommand; `--timeout` may also follow any subcomman
 | Option | Env | Default | Meaning |
 |--------|-----|---------|---------|
 | `--port N` | `QT_PILOT_PORT` | 9718 | probe port |
-| `--timeout D` | `QT_PILOT_TIMEOUT` | 10s | how long to wait for the probe to answer; `D` is seconds, or `500ms` / `2s` |
+| `--timeout D` | `QT_PILOT_TIMEOUT` | 10s | how long to wait for the probe to answer; `D` is seconds (> 0), or `500ms` / `2s`. It bounds a request, not the app's start-up: with nothing listening, the CLI fails at once |
 
 Exit codes: `0` ok, `1` the probe refused or failed the request (stale ref,
-not visible, ambiguous text, timeout of a `wait`, ...), `2` cannot connect,
-`3` the probe did not answer within `--timeout`.
+not visible, ambiguous text, timeout of a `wait`, ...) or a usage error, `2`
+cannot connect, `3` the probe did not answer within `--timeout`.
 
 ## Targeting
 

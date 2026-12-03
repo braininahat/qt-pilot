@@ -35,9 +35,18 @@ def parse_duration(value: str, default_unit: str) -> float:
     return number / 1000.0 if unit == "ms" else number
 
 
+def parse_rpc_timeout(value: str) -> float:
+    """An RPC timeout in seconds; it must be positive (0 would make the
+    socket non-blocking, and connecting would fail as if no probe ran)."""
+    seconds = parse_duration(value, "s")
+    if seconds <= 0:
+        raise ValueError(f"timeout {value!r} must be greater than 0")
+    return seconds
+
+
 def _arg_seconds(value: str) -> float:
     try:
-        return parse_duration(value, "s")
+        return parse_rpc_timeout(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -116,7 +125,7 @@ def _timeout(args: argparse.Namespace) -> float:
     if env is None or not env.strip():
         return DEFAULT_TIMEOUT_S
     try:
-        return parse_duration(env, "s")
+        return parse_rpc_timeout(env)
     except ValueError as exc:
         _fail(f"QT_PILOT_TIMEOUT: {exc}")
     raise AssertionError("unreachable")
@@ -362,12 +371,22 @@ def _add_text_target_args(p: argparse.ArgumentParser, verb: str) -> None:
                    help="with --text: case-insensitive substring match")
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error, which is qt-pilot's "cannot
+    connect" code; usage errors exit 1 like every other refused request.
+    (Subparsers are created with the same class.)"""
+
+    def error(self, message: str):  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {message}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="qt-pilot",
         description="CLI automation for PySide6/QML apps",
-        epilog="Exit codes: 0 ok, 1 the probe refused/failed the request, "
-               "2 cannot connect, 3 timed out.",
+        epilog="Exit codes: 0 ok, 1 the probe refused/failed the request or a "
+               "usage error, 2 cannot connect, 3 timed out.",
     )
     parser.add_argument(
         "--port", "-p", type=int, default=None,
