@@ -169,6 +169,10 @@ def _describe(verb: str, r: dict) -> str:
     line = " ".join(parts)
     for s in r.get("scrolled") or []:
         line += f" after scrolling {s['flickable']} {s['axis']} {s['from']:g}->{s['to']:g}"
+    if match and match.get("undrawn"):
+        print(f"note: {match['undrawn']} non-clickable item(s) hold this text in a "
+              f"property they do not draw (e.g. a page title) and were not considered",
+              file=sys.stderr)
     return line
 
 

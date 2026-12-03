@@ -10,6 +10,8 @@ ApplicationWindow {
     title: "qt-pilot test app"
 
     property string currentPage: "main"
+    // 0: the main fixtures (left/right columns); 1: the review fixtures page.
+    property int fixture: 0
 
     // State the tests observe through `qt-pilot eval`.
     property int signInClicks: 0
@@ -30,6 +32,9 @@ ApplicationWindow {
     property string lastTapped: ""
     property string lastPicked: ""
     property int cardClicks: 0
+    property int deleteAllClicks: 0
+    property int wipeClicks: 0
+    property int reportsClicks: 0
 
     function navigateTo(page) {
         currentPage = page
@@ -37,6 +42,10 @@ ApplicationWindow {
 
     function resetState() {
         currentPage = "main"
+        fixture = 0
+        deleteAllClicks = 0
+        wipeClicks = 0
+        reportsClicks = 0
         signInClicks = 0
         keepClicks = 0
         discardClicks = 0
@@ -86,6 +95,7 @@ ApplicationWindow {
         anchors.fill: parent
         anchors.margins: 20
         spacing: 20
+        visible: window.fixture === 0
 
         // ---- Left column: the original form + ref-invalidation fixtures ----
         ColumnLayout {
@@ -355,6 +365,62 @@ ApplicationWindow {
             }
 
             Item { Layout.fillHeight: true }
+        }
+    }
+
+    // ---- Review fixtures page (fixture === 1) ----
+    Item {
+        id: reviewPage
+        anchors.fill: parent
+        visible: window.fixture === 1
+
+        Column {
+            id: reviewLeft
+            x: 20
+            y: 20
+            width: 360
+            spacing: 8
+
+            // A container whose title is drawn by a child label, with a
+            // dangerous button at the container's centre: clicking the text
+            // must hit the label, never the container's centre.
+            Page {
+                width: 300
+                height: 140
+                title: "Patients"
+                header: Label { text: "Patients" }
+                Button {
+                    anchors.centerIn: parent
+                    text: "Delete All"
+                    onClicked: window.deleteAllClicks++
+                }
+            }
+
+            // A title nothing draws: not visible text, so not a match.
+            Page {
+                width: 300
+                height: 100
+                title: "Archive"
+                Button {
+                    anchors.centerIn: parent
+                    text: "Wipe Archive"
+                    onClicked: window.wipeClicks++
+                }
+            }
+
+            // The same text drawn by a button and held (undrawn) by a page.
+            Row {
+                spacing: 8
+                Button {
+                    text: "Reports"
+                    onClicked: window.reportsClicks++
+                }
+                Page {
+                    width: 100
+                    height: 40
+                    title: "Reports"
+                }
+            }
         }
     }
 

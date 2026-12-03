@@ -130,19 +130,29 @@ modal popup (it would land on the popup).
 
 ### Click by text
 
-`click --text "Keep Recording"` clicks the visible item whose own text
-(`text`, `placeholderText`, `title`, ...) is exactly that string. Visible means
-not hidden and non-zero size — items scrolled out of view count and are
-scrolled in. With 0 or more than 1 match the command fails and lists the
-candidates in reading order (top-to-bottom, left-to-right); `--nth N` (1-based)
-picks one, `--contains` switches to a case-insensitive substring match.
-Non-clickable items such as a `Label` inside a list delegate match too — the
-click goes to whatever handles clicks at that spot.
+`click --text "Keep Recording"` clicks the visible item whose text is exactly
+that string. Visible means not hidden and non-zero size — items scrolled out of
+view count and are scrolled in. With 0 or more than 1 match the command fails
+and lists the candidates in reading order (top-to-bottom, left-to-right);
+`--nth N` (1-based) picks one, `--contains` switches to a case-insensitive
+substring match.
+
+- Clickable items match on any text property (`text`, `placeholderText`,
+  `title`, ...).
+- Non-clickable items match only when they draw the text themselves (`Text`,
+  `Label`, `TextInput`, `TextEdit`), e.g. a `Label` inside a list delegate — the
+  click goes to whatever handles clicks at that spot. A `Page`, `GroupBox` or
+  custom card whose `title` / `label` property holds the text is never the
+  match (its centre could be anything); the label that draws the title is. A
+  title that nothing draws is not on screen and does not match: the
+  no-match error lists such holders, and when another item matched, a `note:`
+  on stderr says how many were not considered.
 
 The same text often appears at several nesting levels (a `Button` and the
 label inside it). Such nested duplicates count once: a non-clickable match
-inside another match, or one that contains a clickable match, is folded into
-it.
+inside a clickable one, or containing one, is folded into the clickable one;
+of two nested non-clickable matches the inner one (where the text is drawn) is
+kept.
 
 ### What `snapshot -i` lists
 

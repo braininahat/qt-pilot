@@ -362,9 +362,15 @@ class Probe(QObject):
             return None  # issued for an earlier label: not this element any more
         return ref
 
-    def _text_matches(self, text: str, contains: bool) -> tuple[list[locate.TextMatch], int]:
+    def _text_matches(self, text: str, contains: bool) -> locate.TextSearch:
         window = self._get_window()
         return locate.find_text(window.contentItem(), text, contains)
+
+    @staticmethod
+    def _undrawn_line(m: locate.TextMatch) -> str:
+        r = m.rect
+        return (f"  [{m.desc.cls}] holds it in its {m.prop} property but does not draw it "
+                f"(at ({int(r.x())},{int(r.y())} {int(r.width())}x{int(r.height())}))")
 
     def _candidate_line(self, index: int, m: locate.TextMatch) -> str:
         ref = self._live_ref(m.item, m.desc)
@@ -386,15 +392,21 @@ class Probe(QObject):
     def _resolve_text(self, text: str, nth: int | None, contains: bool) -> Target:
         if not text or not text.strip():
             raise ValueError("--text needs a non-empty string")
-        matches, folded = self._text_matches(text, contains)
+        search = self._text_matches(text, contains)
+        matches = search.matches
         how = "containing" if contains else "with text exactly"
         if not matches:
-            near, _ = (self._text_matches(text, True) if not contains else ([], 0))
+            near = self._text_matches(text, True).matches if not contains else []
             msg = f'no visible item {how} "{text}"'
+            if search.undrawn:
+                msg += (f"; {len(search.undrawn)} non-clickable item(s) hold that text "
+                        f"without drawing it, so it is not on screen (target them by "
+                        f"@ref or coordinates if you mean them):\n"
+                        + "\n".join(self._undrawn_line(m) for m in search.undrawn[:10]))
             if near:
-                msg += ("; items containing it (use --contains, or the exact text):\n"
+                msg += ("\nitems containing it (use --contains, or the exact text):\n"
                         + "\n".join(self._candidate_line(i, m) for i, m in enumerate(near[:10], 1)))
-            else:
+            elif not search.undrawn:
                 msg += (" (ListView delegates outside the viewport may not exist "
                         "yet: scroll the list first)")
             raise NoMatchError(msg)
@@ -414,7 +426,8 @@ class Probe(QObject):
         m = matches[index - 1]
         ref = self._live_ref(m.item, m.desc)
         return Target(item=m.item, desc=m.desc, ref=ref,
-                      match={"index": index, "of": len(matches), "folded": folded})
+                      match={"index": index, "of": len(matches), "folded": search.folded,
+                             "undrawn": len(search.undrawn)})
 
     def _target(self, ref: str | None, text: str | None, nth: int | None,
                 contains: bool) -> Target:
@@ -718,7 +731,7 @@ class Probe(QObject):
             if ref is not None:
                 done, last_seen = self._wait_ref_tick(ref, gone)
             else:
-                matches, _ = self._text_matches(text, contains)  # type: ignore[arg-type]
+                matches = self._text_matches(text, contains).matches  # type: ignore[arg-type]
                 done = (not matches) if gone else bool(matches)
                 last_seen = (f"{len(matches)} visible match(es): "
                              + "; ".join(f'[{m.desc.cls}] "{m.text}"' for m in matches[:5])

@@ -302,6 +302,33 @@ class TestClickByText:
         assert proc.stdout.startswith('clicked [Button] "Stop Recording" (text match 1 of 1)')
         assert app.eval("recordToggles") == 2
 
+    def test_container_title_never_takes_the_click_from_the_label_drawing_it(self, app: App):
+        # Page { title: "Patients"; header: Label { text: "Patients" } } with
+        # "Delete All" at the page's centre: the match is the label that
+        # draws the text, not the page whose title property holds it.
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Patients")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith('clicked [Label] "Patients" (text match 1 of 1)'), proc.stdout
+        assert app.eval("deleteAllClicks") == 0
+
+    def test_title_that_nothing_draws_is_not_a_match(self, app: App):
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Archive")
+        assert proc.returncode == 1, proc.stdout
+        assert 'no visible item with text exactly "Archive"' in proc.stderr
+        assert "[Page] holds it in its title property but does not draw it" in proc.stderr
+        assert app.eval("wipeClicks") == 0
+        assert app.cli("wait", "--text", "Archive", "--timeout", "100").returncode == 1
+
+    def test_skipped_undrawn_holder_is_noted(self, app: App):
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Reports")
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.startswith('clicked [Button] "Reports" (text match 1 of 1)'), proc.stdout
+        assert "note: 1 non-clickable item(s) hold this text" in proc.stderr
+        assert app.eval("reportsClicks") == 1
+
     def test_text_and_ref_are_mutually_exclusive(self, app: App):
         proc = app.cli("click", "@e1", "--text", "Sign In")
         assert proc.returncode == 1

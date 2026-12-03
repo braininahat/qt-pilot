@@ -456,6 +456,35 @@ class TextMatch:
     desc: Desc
     text: str
     rect: QRectF
+    prop: str = "text"   # the property the text was read from
+
+
+@dataclass
+class TextSearch:
+    """Result of a text search.
+
+    ``matches`` are the candidates, in reading order. ``folded`` counts
+    nested duplicates dropped in favour of another match (a Button's inner
+    label, a container whose title a child label draws). ``undrawn`` are
+    non-clickable items that hold the text in a property (``title``,
+    ``label``, ...) that neither they nor any descendant draw: the text is
+    not on screen, so they are not candidates — they are reported so the
+    caller can say why they were skipped.
+    """
+
+    matches: list[TextMatch]
+    folded: int
+    undrawn: list[TextMatch]
+
+
+# Items that draw their own text. A non-clickable item of any other class
+# only *holds* text in a property (Page.title, a custom card's `label`);
+# whatever draws it is a descendant.
+TEXT_DRAWING_BASES = ("QQuickText", "QQuickTextInput", "QQuickTextEdit")
+
+
+def draws_text(item: QQuickItem) -> bool:
+    return any(item.inherits(base) for base in TEXT_DRAWING_BASES)
 
 
 def _walk_shown(item: QQuickItem) -> Iterator[QQuickItem]:
@@ -466,46 +495,68 @@ def _walk_shown(item: QQuickItem) -> Iterator[QQuickItem]:
         yield from _walk_shown(child)
 
 
-def find_text(root: QQuickItem, query: str, contains: bool) -> tuple[list[TextMatch], int]:
-    """Visible items whose own text matches ``query``.
+def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
+    """Visible items whose text matches ``query``.
 
     "Visible" means effectively visible with a non-zero size — items scrolled
     out of a view still count (acting on one scrolls it into view). Exact
     match compares the stripped text; ``contains`` is a case-insensitive
     substring match.
 
-    The same text often appears at several nesting levels (a Button and the
-    label inside it). Those nested duplicates are folded: a non-clickable
-    match inside another match, or a non-clickable match that contains a
-    clickable match, is dropped in favour of the other. Returns the kept
-    matches in reading order (top-to-bottom, left-to-right) and the number of
-    folded matches.
+    A clickable item matches on any text property (a Button's ``text``, a
+    TextField's placeholder). A non-clickable item matches only if it draws
+    the text itself (Text/Label/TextInput/TextEdit): a Page or card whose
+    ``title`` / ``label`` property holds the text does not, because clicking
+    its centre would hit whatever sits there — the label that draws the
+    title is the match instead.
+
+    The same text often appears at several nesting levels. Nested
+    duplicates are folded:
+
+    * a non-clickable match inside a clickable match (a Button's inner
+      label) is dropped in favour of the clickable one;
+    * a non-clickable match that contains a clickable match is dropped in
+      favour of the clickable one;
+    * a non-clickable match that contains another non-clickable match is
+      dropped in favour of the innermost one, which is where the text is
+      drawn.
     """
     needle = query.strip()
     raw: list[TextMatch] = []
+    containers: list[TextMatch] = []
     for item in _walk_shown(root):
-        text, _ = own_text(item)
+        text, prop = own_text(item)
         if text is None:
             continue
         hit = (needle.lower() in text.lower()) if contains else (text == needle)
-        if hit:
-            raw.append(TextMatch(item=item, desc=describe(item), text=text,
-                                 rect=scene_rect(item)))
+        if not hit:
+            continue
+        m = TextMatch(item=item, desc=describe(item), text=text,
+                      rect=scene_rect(item), prop=prop or "text")
+        if m.desc.kind is None and not draws_text(item):
+            containers.append(m)
+        else:
+            raw.append(m)
 
-    matched_keys = {item_key(m.item): m for m in raw}
-    kept: list[TextMatch] = []
     folded = 0
+    undrawn: list[TextMatch] = []
+    for c in containers:
+        if any(is_ancestor(c.item, m.item) for m in raw):
+            folded += 1   # a descendant draws (or is) the text
+        else:
+            undrawn.append(c)
+
+    kept: list[TextMatch] = []
     for m in raw:
-        anc_matches = [matched_keys[item_key(a)] for a in ancestors(m.item)
-                       if item_key(a) in matched_keys]
-        if m.desc.kind is None and anc_matches:
-            folded += 1
+        if m.desc.kind is None and any(
+                o is not m and o.desc.kind is not None and is_ancestor(o.item, m.item)
+                for o in raw):
+            folded += 1   # inside a clickable match
             continue
         if m.desc.kind is None and any(
-                o is not m and o.desc.kind is not None and is_ancestor(m.item, o.item)
-                for o in raw):
-            folded += 1
+                o is not m and is_ancestor(m.item, o.item) for o in raw):
+            folded += 1   # contains a clickable match, or a more specific label
             continue
         kept.append(m)
     kept.sort(key=lambda m: (round(m.rect.y()), round(m.rect.x())))
-    return kept, folded
+    return TextSearch(matches=kept, folded=folded, undrawn=undrawn)
