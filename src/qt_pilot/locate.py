@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterator
 
-from PySide6.QtCore import QMetaObject, QRectF, Qt
+from PySide6.QtCore import QMetaObject, QPointF, QRectF, Qt
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtWidgets import QApplication
 from shiboken6 import getCppPointer, isValid
@@ -71,6 +71,10 @@ class BlockedError(TargetError):
 
 class DisabledError(TargetError):
     kind = "disabled"
+
+
+class NotClickableError(TargetError):
+    kind = "not_clickable"
 
 
 class NoMatchError(TargetError):
@@ -481,6 +485,87 @@ def popup_name(popup_item: QQuickItem) -> str:
     if name.startswith("QQuick"):
         name = name[len("QQuick"):]
     return f'{name} "{popup.objectName()}"' if popup.objectName() else name
+
+
+# ----------------------------------------------------------------------------
+# Pointer delivery: which item a click at a point would actually reach
+# ----------------------------------------------------------------------------
+
+_LEFT = _enum_value(Qt.MouseButton.LeftButton)
+
+
+def _has_tap_handler(item: QQuickItem) -> bool:
+    for child in item.children():
+        if child.inherits("QQuickTapHandler") and child.property("enabled"):
+            buttons = child.property("acceptedButtons")
+            if buttons is None or _enum_value(buttons) & _LEFT:
+                return True
+    return False
+
+
+def takes_press(item: QQuickItem, scene_point: QPointF) -> bool:
+    """Whether a left press at ``scene_point`` delivered to ``item`` stops there.
+
+    Mirrors what Qt Quick items do with a press they are offered:
+
+    * an enabled TapHandler takes it;
+    * an item that does not accept the left button lets it through;
+    * Text / Label accept the left button but take the press only on a link;
+    * a non-interactive Flickable lets it through;
+    * the popup Overlay lets it through unless a modal popup is open (modal
+      popups are checked separately, see ``blocking_popup``);
+    * anything else that accepts the left button takes it (controls,
+      MouseArea, text inputs, Pane/Page/Frame backgrounds, popups).
+    """
+    if item.inherits("QQuickOverlay"):
+        return False
+    if _has_tap_handler(item):
+        return True
+    if not _enum_value(item.acceptedMouseButtons()) & _LEFT:
+        return False
+    if item.inherits("QQuickText"):
+        local = item.mapFromScene(scene_point)
+        return bool(item.linkAt(local.x(), local.y()))
+    if item.inherits("QQuickFlickable") and not item.property("interactive"):
+        return False
+    return True
+
+
+def _delivery_candidates(item: QQuickItem, scene_point: QPointF) -> Iterator[QQuickItem]:
+    """Items under ``scene_point`` in Qt's pointer-delivery order, topmost first.
+
+    Same traversal as Qt Quick's delivery agent: children in reverse paint
+    order (z, then child order), an item after its children with z >= 0 and
+    before those with z < 0, hidden and disabled subtrees skipped, and a
+    clipping item's subtree skipped when the point is outside it.
+    """
+    local = item.mapFromScene(scene_point)
+    inside = item.contains(local)
+    if item.clip() and not inside:
+        return
+    children = sorted(item.childItems(), key=lambda c: c.z())  # stable
+    order: list[QQuickItem] = list(children)
+    if inside:
+        pos = next((i for i, c in enumerate(children) if c.z() >= 0), len(children))
+        order.insert(pos, item)
+    for node in reversed(order):
+        if node is item:
+            yield item
+        elif node.isVisible() and node.isEnabled():
+            yield from _delivery_candidates(node, scene_point)
+
+
+def receiver_at(window: object, scene_point: QPointF) -> QQuickItem | None:
+    """The item a left click at ``scene_point`` would be delivered to, or None.
+
+    A model of Qt's delivery (see ``takes_press``), not a dry run: an item
+    that decides at run time to reject a press (``mouse.accepted = false``
+    in a MouseArea's onPressed) is assumed to take it.
+    """
+    for item in _delivery_candidates(window.contentItem(), scene_point):  # type: ignore[attr-defined]
+        if takes_press(item, scene_point):
+            return item
+    return None
 
 
 # ----------------------------------------------------------------------------

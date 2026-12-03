@@ -31,6 +31,7 @@ from qt_pilot.locate import (
     Desc,
     DisabledError,
     NoMatchError,
+    NotClickableError,
     NotVisibleError,
     StaleRefError,
     TargetError,
@@ -443,17 +444,93 @@ class Probe(QObject):
     # Pointer targeting: ensure-visible, modal check, click point
     # ------------------------------------------------------------------
 
+    def _revalidate(self, target: Target, when: str) -> None:
+        """Refuse a target that changed after it was resolved.
+
+        Scrolling runs the event loop, so app code runs too: the target can
+        be destroyed, hidden or relabelled by it.
+        """
+        item = target.item
+        what = target.describe()
+        if not isValid(item):
+            raise StaleRefError(f"{what} was destroyed {when}. Nothing was done; "
+                                f"take a new snapshot")
+        if not locate.is_shown(item):
+            raise StaleRefError(f"{what} was hidden {when}. Nothing was done; "
+                                f"take a new snapshot")
+        desc = locate.describe(item)
+        if desc.cls != target.desc.cls or desc.label != target.desc.label:
+            now = f'"{desc.label}"' if desc.label else "(no label)"
+            raise StaleRefError(f"{what} changed {when}: its label is now {now}. "
+                                f"Nothing was done; take a new snapshot")
+
+    def _item_summary(self, item: QQuickItem) -> dict:
+        """How to name an item that is not the target (e.g. a click receiver)."""
+        if item.inherits("QQuickPopupItem"):
+            return {"ref": None, "cls": locate.popup_name(item), "label": None,
+                    "popup": True}
+        desc = locate.describe(item)
+        out: dict[str, Any] = {"ref": self._live_ref(item, desc), "cls": desc.cls,
+                               "label": desc.text}
+        popup_item = next((a for a in locate.ancestors(item)
+                           if a.inherits("QQuickPopupItem")), None)
+        if popup_item is not None:
+            out["in_popup"] = locate.popup_name(popup_item)
+        return out
+
+    @staticmethod
+    def _summary_text(s: dict) -> str:
+        if s.get("popup"):
+            return s["cls"]
+        parts = [s["ref"]] if s.get("ref") else []
+        parts.append(f"[{s['cls']}]")
+        if s.get("label"):
+            parts.append(f'"{s["label"]}"')
+        if s.get("in_popup"):
+            parts.append(f"in {s['in_popup']}")
+        return " ".join(parts)
+
+    def _check_receiver(self, target: Target, where: dict) -> None:
+        """Refuse a click that would not reach the target; record who gets it.
+
+        A clickable target must receive the click itself (or through one of
+        its descendants). A non-clickable text target (a Label in a list
+        row) accepts whatever handles clicks at that spot, which is reported
+        as ``received_by``; if nothing does, the click is refused.
+        """
+        item = target.item
+        x, y = where["x"], where["y"]
+        receiver = locate.receiver_at(item.window(), QPointF(x, y))
+        if receiver is None:
+            itself = ("is not clickable itself and nothing under it handles clicks"
+                      if target.desc.kind is None else
+                      "does not take a press there")
+            raise NotClickableError(
+                f"nothing at ({x},{y}) accepts a click: {target.describe()} {itself}. "
+                f"Nothing was clicked.")
+        related = receiver is item or locate.is_ancestor(item, receiver)
+        if target.desc.kind is not None and not related:
+            raise BlockedError(
+                f"a click on {target.describe()} at ({x},{y}) would go to "
+                f"{self._summary_text(self._item_summary(receiver))}, which covers it. "
+                f"Nothing was clicked.")
+        if receiver is not item:
+            where["received_by"] = self._item_summary(receiver)
+
     def _bring_into_view(self, target: Target) -> dict:
         """Scroll ``target`` into view and return where it can be clicked.
 
-        Raises NotVisibleError if no part of it can be brought inside the
-        window (and every clipping ancestor), BlockedError if a modal popup
-        would swallow the click. Never returns a point outside the window.
+        Raises StaleRefError if scrolling destroyed, hid or relabelled it,
+        NotVisibleError if no part of it can be brought inside the window
+        (and every clipping ancestor), BlockedError if a modal popup would
+        swallow the click. Never returns a point outside the window.
         """
         item = target.item
         if item.window() is None:
             raise NotVisibleError(f"{target.describe()} is not in a window")
         scrolled = locate.ensure_visible(item)
+        if scrolled:
+            self._revalidate(target, "while scrolling it into view")
         vis, culprit = locate.visible_rect(item)
         if vis.width() < 1 or vis.height() < 1:
             r = locate.scene_rect(item)
@@ -498,6 +575,7 @@ class Probe(QObject):
     def _click_item(self, target: Target, action: str = "click") -> dict:
         self._check_enabled(target, action)
         where = self._bring_into_view(target)
+        self._check_receiver(target, where)
         window = target.item.window()
         QTest.mouseClick(window, Qt.MouseButton.LeftButton,
                          Qt.KeyboardModifier.NoModifier,
@@ -540,10 +618,14 @@ class Probe(QObject):
             raise NotVisibleError(
                 f"({x},{y}) is outside the window ({window.width()}x{window.height()}); "
                 f"nothing was clicked")
+        # Reported, not enforced: a click on empty space is legitimate (it
+        # closes a popup, or drops focus), so the caller just learns of it.
+        receiver = locate.receiver_at(window, QPointF(x, y))
         QTest.mouseClick(window, Qt.MouseButton.LeftButton,
                          Qt.KeyboardModifier.NoModifier, QPoint(x, y))
         QApplication.processEvents()
-        return {"ok": True, "action": "click", "x": x, "y": y}
+        return {"ok": True, "action": "click", "x": x, "y": y,
+                "received_by": self._item_summary(receiver) if receiver is not None else None}
 
     def _type_chars(self, window: QQuickWindow, text: str) -> None:
         for char in text:

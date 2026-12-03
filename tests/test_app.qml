@@ -36,6 +36,11 @@ ApplicationWindow {
     property int wipeClicks: 0
     property int reportsClicks: 0
     property int lastDevice: -1
+    property int coveredClicks: 0
+    property int overlayClicks: 0
+    property int underTipClicks: 0
+    property int hideOnScrollClicks: 0
+    property int underneathClicks: 0
 
     function navigateTo(page) {
         currentPage = page
@@ -48,6 +53,14 @@ ApplicationWindow {
         wipeClicks = 0
         reportsClicks = 0
         lastDevice = -1
+        coveredClicks = 0
+        overlayClicks = 0
+        underTipClicks = 0
+        hideOnScrollClicks = 0
+        underneathClicks = 0
+        tipPopup.close()
+        hideOnScroll.contentY = 0
+        hideOnScrollButton.visible = true
         settingsScroll.contentItem.contentY = 0
         deviceList.positionViewAtBeginning()
         signInClicks = 0
@@ -425,6 +438,61 @@ ApplicationWindow {
                     title: "Reports"
                 }
             }
+
+            // A button covered by a sibling overlay that takes clicks.
+            Item {
+                width: 300
+                height: 40
+                Button {
+                    anchors.fill: parent
+                    text: "Covered"
+                    onClicked: window.coveredClicks++
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    color: "#40000000"
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: window.overlayClicks++
+                    }
+                }
+            }
+
+            // A button that a non-modal popup (openTip()) covers exactly.
+            Button {
+                id: underTipButton
+                width: 300
+                text: "Under Tip"
+                onClicked: window.underTipClicks++
+            }
+
+            // Scrolling this flickable hides its button, revealing another
+            // button underneath at the same place.
+            Flickable {
+                id: hideOnScroll
+                width: 300
+                height: 60
+                clip: true
+                contentHeight: 600
+                onContentYChanged: if (contentY > 10) hideOnScrollButton.visible = false
+                Button {
+                    y: 400
+                    z: -1
+                    width: 300
+                    text: "Underneath"
+                    onClicked: window.underneathClicks++
+                }
+                Button {
+                    id: hideOnScrollButton
+                    y: 400
+                    width: 300
+                    text: "Hide On Scroll"
+                    onClicked: window.hideOnScrollClicks++
+                }
+            }
+
+            // Text with nothing under it that handles clicks.
+            Text { text: "Plain Caption" }
         }
 
         Column {
@@ -496,6 +564,29 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    Popup {
+        id: tipPopup
+        objectName: "tipPopup"
+        modal: false
+        closePolicy: Popup.NoAutoClose
+        contentItem: Item {}
+    }
+
+    function openTip() {
+        var p = underTipButton.mapToItem(null, 0, 0)
+        tipPopup.x = p.x
+        tipPopup.y = p.y
+        tipPopup.width = underTipButton.width
+        tipPopup.height = underTipButton.height
+        tipPopup.open()
+        return true
+    }
+
+    function closeTip() {
+        tipPopup.close()
+        return true
     }
 
     Timer {

@@ -128,8 +128,27 @@ non-scrolling `clip: true` parent), the command fails and nothing is clicked.
 Coordinates outside the window are refused too. Snapshot lines mark such items
 `[offscreen]` (no visible part) or `[clipped]` (partly visible).
 
-A click is also refused when the target is disabled, or sits behind an open
-modal popup (it would land on the popup).
+A click is also refused when the target is disabled, sits behind an open
+modal popup (it would land on the popup), or would be received by some other
+item: an overlay with a `MouseArea`, a non-modal popup or tooltip covering it,
+a scroll bar over its centre. qt-pilot finds the receiver the way Qt delivers a
+press — topmost first in paint order, skipping hidden and disabled subtrees,
+`Text`/`Label` (they only take presses on links) and non-interactive
+`Flickable`s. (An item that rejects a press at run time, e.g. with
+`mouse.accepted = false` in `onPressed`, is assumed to take it.) If scrolling
+the target into view hid, destroyed or relabelled it (app code runs while
+scrolling), the action is refused too.
+
+A non-clickable `--text` match (a `Label` in a list row) is clicked through
+whatever handles clicks at that spot, and the output names it:
+
+```
+clicked [Text] "Grace Hopper" (text match 1 of 1) at (556,247) -> received by @e19 [MouseArea] "Grace Hopper"
+```
+
+If nothing there handles clicks, the command fails. Coordinate clicks name
+their receiver too (`-> no item accepts a click there` when there is none) but
+are not refused: clicking empty space is how a popup is dismissed.
 
 ### Click by text
 
@@ -193,9 +212,11 @@ Methods: `snapshot`, `screenshot`, `click` (`ref` | `text` [+ `nth`, `contains`]
 `press`, `scroll`, `eval`, `get`, `get_context`, `wait` (`ref` | `ms` | `text`
 [+ `gone`, `contains`, `timeout` in ms]), `status`. Action results describe the
 target: `{"ok": true, "ref", "cls", "label", "x", "y", "visible_rect",
-"clipped", "scrolled": [{"flickable", "axis", "from", "to"}], "match"}`.
-Errors carry `{"code": -32000, "message", "data": {"kind"}}` where `kind` is
-one of `stale_ref`, `not_visible`, `blocked`, `disabled`, `no_match`,
+"clipped", "scrolled": [{"flickable", "axis", "from", "to"}], "match",
+"received_by"}` (`received_by` — `{"ref", "cls", "label"}` — only when an item
+other than the target takes the click). Errors carry
+`{"code": -32000, "message", "data": {"kind"}}` where `kind` is one of
+`stale_ref`, `not_visible`, `blocked`, `disabled`, `not_clickable`, `no_match`,
 `ambiguous`, `target`, or a Python exception name. Unparseable lines get a
 `-32700` parse error.
 

@@ -115,7 +115,8 @@ qt-pilot scroll down 300                # wheel-scroll at the window centre
 What `click` guarantees:
 
 - **Scrolled into view.** Every `ListView` / `ScrollView` / `Flickable` around the target is scrolled until the target is inside the window and not clipped — nested ones too, e.g. a list embedded below the fold of a scrolling page; the output says what was scrolled (`after scrolling ListView "devices" y 0->1080 after scrolling ScrollView "page" y 0->297`). The click lands in the centre of the visible part.
-- **Refused, not faked.** If the target cannot be made visible (outside the window with nothing to scroll, or clipped by a non-scrolling parent), is disabled, or is behind an open modal popup, the command exits 1 and nothing is clicked. Coordinates outside the window are refused too.
+- **Delivered to the target.** qt-pilot works out which item would receive the press (the way Qt delivers it: topmost first, `Text`/`Label` let it through). If another item would get it — an overlay, a non-modal popup or tooltip, a scroll bar — the click is refused: `would go to @e38 [MouseArea], which covers it`. When the target is a non-clickable label (`--text` on a list row's `Label`), the receiver is reported instead: `-> received by @e19 [MouseArea] "Grace Hopper"`; if nothing there handles clicks, it fails.
+- **Refused, not faked.** If the target cannot be made visible (outside the window with nothing to scroll, or clipped by a non-scrolling parent), is disabled, is behind an open modal popup, or was hidden/destroyed/relabelled by the app while it was being scrolled into view, the command exits 1 and nothing is clicked. Coordinates outside the window are refused too; coordinates inside it are clicked and the receiver is named.
 
 **Click by text** (`--text`) matches text exactly (stripped). It reaches non-interactive labels too — e.g. a `Label` in a patient list whose row has a `MouseArea`; the click goes to whatever handles clicks there. 0 matches → error with near misses; several → error listing `--nth 1 ... --nth N` with positions and refs. Prefer `--text` when the label is unique: it does not depend on a ref being fresh. A Button and the label inside it count as one match. A non-clickable container (`Page`, section card) whose `title` holds the text never matches itself — the label that draws the title does; a title nothing draws is not visible text and does not match (the error says so).
 
@@ -199,7 +200,7 @@ qt-pilot --port 9999 status                      # CLI side
 | Code | Meaning |
 |------|---------|
 | 0 | done |
-| 1 | the probe refused or failed the request — nothing was done (stale ref, not visible, disabled, blocked by a modal, ambiguous/no text match, `wait` timed out, `fill` did not take) |
+| 1 | the probe refused or failed the request — nothing was done (stale ref, not visible, disabled, blocked by a modal or covered by another item, nothing clickable there, ambiguous/no text match, `wait` timed out, `fill` did not take) |
 | 2 | cannot connect (app not running with `QT_PILOT=1`, wrong port) |
 | 3 | no answer within `--timeout` |
 
@@ -212,6 +213,8 @@ qt-pilot --port 9999 status                      # CLI side
 | "Ref @eN not found ... never issued" | Typo, or a ref from another app run — re-snapshot |
 | `cannot make ... visible` | The element is outside the window / clipped and nothing can scroll it in — resize the window or reach it another way |
 | `is behind the modal ...` | Close the dialog first (its buttons are clickable) |
+| `would go to ..., which covers it` | Something lies over the element (popup, tooltip, overlay); close or move it — screenshot to see it |
+| `nothing at (x,y) accepts a click` | The text you targeted is not clickable and nothing under it is; find the control that does the action |
 | `is disabled` | The app disabled it — check what it is waiting for |
 | `N visible items with text exactly ...` | Add `--nth N` from the listed candidates |
 | `no visible item with text ...` | Check the near misses listed; long lists only create rows near the viewport — `scroll` the list, then retry |

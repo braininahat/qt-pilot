@@ -148,6 +148,23 @@ def _check_ref(ref: str) -> None:
               f"'@objectName' for QML-named items, or --text \"Label\".")
 
 
+def _receiver_text(s: dict | None) -> str:
+    """'received by @e12 [MouseArea] "Grace Hopper"' for a click receiver."""
+    if s is None:
+        return "no item accepts a click there"
+    if s.get("popup"):
+        return f"received by {s['cls']}"
+    parts = ["received by"]
+    if s.get("ref"):
+        parts.append(s["ref"])
+    parts.append(f"[{s['cls']}]")
+    if s.get("label"):
+        parts.append(f'"{s["label"]}"')
+    if s.get("in_popup"):
+        parts.append(f"in {s['in_popup']}")
+    return " ".join(parts)
+
+
 def _describe(verb: str, r: dict) -> str:
     """One line saying what was acted on, e.g. for click:
     clicked @e11 [ThemedButton] "Keep Recording" at (1280,731)
@@ -169,6 +186,8 @@ def _describe(verb: str, r: dict) -> str:
     line = " ".join(parts)
     for s in r.get("scrolled") or []:
         line += f" after scrolling {s['flickable']} {s['axis']} {s['from']:g}->{s['to']:g}"
+    if "received_by" in r:
+        line += " -> " + _receiver_text(r["received_by"])
     if match and match.get("undrawn"):
         print(f"note: {match['undrawn']} non-clickable item(s) hold this text in a "
               f"property they do not draw (e.g. a page title) and were not considered",

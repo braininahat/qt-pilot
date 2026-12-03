@@ -131,7 +131,7 @@ class TestEnsureVisible:
         y = int(m.group(2)) + int(m.group(4)) // 2
         proc = app.cli("click", str(x), str(y))
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.strip() == f"clicked at ({x},{y})"
+        assert proc.stdout.startswith(f"clicked at ({x},{y})")
         assert app.eval("signInClicks") == 1
 
     def test_scroll_to_scrolls_without_clicking(self, app: App):
@@ -176,6 +176,73 @@ class TestEnsureVisible:
         proc = app.cli("click", other)
         assert proc.returncode == 1
         assert "is disabled" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 1b. What actually receives the click
+# ---------------------------------------------------------------------------
+
+class TestReceiver:
+    def test_target_covered_by_an_overlay_is_refused(self, app: App):
+        app.eval("fixture = 1")
+        covered = ref_for(snapshot(app, "-i"), "Covered", cls="Button")
+        for args in (("click", covered), ("click", "--text", "Covered")):
+            proc = app.cli(*args)
+            assert proc.returncode == 1, (args, proc.stdout)
+            assert '[Button] "Covered"' in proc.stderr
+            assert re.search(r"would go to (@e\d+ )?\[MouseArea\], which covers it",
+                             proc.stderr), proc.stderr
+            assert "Nothing was clicked" in proc.stderr
+        assert app.eval("overlayClicks") == 0
+        assert app.eval("coveredClicks") == 0
+
+    def test_target_under_a_non_modal_popup_is_refused(self, app: App):
+        app.eval("fixture = 1")
+        app.eval("openTip()")
+        proc = app.cli("click", "--text", "Under Tip")
+        assert proc.returncode == 1, proc.stdout
+        assert 'would go to Popup "tipPopup"' in proc.stderr, proc.stderr
+        assert app.eval("underTipClicks") == 0
+        app.eval("closeTip()")
+        assert app.cli("click", "--text", "Under Tip").returncode == 0
+        assert app.eval("underTipClicks") == 1
+
+    def test_target_hidden_while_scrolling_it_into_view_is_not_clicked(self, app: App):
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Hide On Scroll")
+        assert proc.returncode == 1, proc.stdout
+        assert '[Button] "Hide On Scroll" was hidden while scrolling it into view' in proc.stderr
+        assert app.eval("underneathClicks") == 0
+        assert app.eval("hideOnScrollClicks") == 0
+
+    def test_label_click_names_the_item_that_received_it(self, app: App):
+        proc = app.cli("click", "--text", "Grace Hopper")
+        assert proc.returncode == 0, proc.stderr
+        assert re.search(r'clicked \[Text\] "Grace Hopper" .* -> received by @e\d+ '
+                         r'\[MouseArea\] "Grace Hopper"', proc.stdout), proc.stdout
+        assert app.eval("lastPatient") == "Grace Hopper"
+
+    def test_text_with_nothing_clickable_under_it_errors(self, app: App):
+        app.eval("fixture = 1")
+        proc = app.cli("click", "--text", "Plain Caption")
+        assert proc.returncode == 1, proc.stdout
+        assert "nothing at (" in proc.stderr and "accepts a click" in proc.stderr
+        assert "Nothing was clicked" in proc.stderr
+
+    def test_coordinate_click_names_what_received_it(self, app: App):
+        tree = snapshot(app, "-i")
+        m = re.search(r'\[Button\] "Sign In" \((\d+),(\d+) (\d+)x(\d+)\)', tree)
+        assert m, tree
+        x = int(m.group(1)) + int(m.group(3)) // 2
+        y = int(m.group(2)) + int(m.group(4)) // 2
+        proc = app.cli("click", str(x), str(y))
+        assert proc.returncode == 0, proc.stderr
+        assert re.fullmatch(rf'clicked at \({x},{y}\) -> received by @e\d+ \[Button\] "Sign In"\n',
+                            proc.stdout), proc.stdout
+        assert app.eval("signInClicks") == 1
+        empty = app.cli("click", "790", "690")
+        assert empty.returncode == 0, empty.stderr
+        assert "-> no item accepts a click there" in empty.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +407,8 @@ class TestClickByText:
         app.eval("fixture = 1")
         proc = app.cli("click", "--text", "Reports")
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.startswith('clicked [Button] "Reports" (text match 1 of 1)'), proc.stdout
+        assert re.match(r'clicked (@e\d+ )?\[Button\] "Reports" \(text match 1 of 1\)',
+                        proc.stdout), proc.stdout
         assert "note: 1 non-clickable item(s) hold this text" in proc.stderr
         assert app.eval("reportsClicks") == 1
 
