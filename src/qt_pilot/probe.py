@@ -551,11 +551,7 @@ class Probe(QObject):
             raise NotVisibleError(
                 f"cannot make {target.describe()} visible: {why}; {where}{tried}. "
                 f"Nothing was clicked.")
-        blocker = locate.blocking_popup(item)
-        if blocker is not None:
-            raise BlockedError(
-                f"{target.describe()} is behind the modal {locate.popup_name(blocker)}; "
-                f"a click would land on the popup. Nothing was clicked.")
+        self._check_not_blocked(target, "click", "clicked")
         x = int(vis.x() + vis.width() / 2)
         y = int(vis.y() + vis.height() / 2)
         full = locate.scene_rect(item)
@@ -565,6 +561,18 @@ class Probe(QObject):
             "clipped": vis != full,
             "scrolled": [s.as_dict() for s in scrolled],
         }
+
+    def _check_not_blocked(self, target: Target, action: str, done: str) -> None:
+        """Refuse a target behind an open modal popup.
+
+        The user could neither click it nor give it keyboard focus, so
+        neither may qt-pilot (``forceActiveFocus`` would bypass the popup).
+        """
+        blocker = locate.blocking_popup(target.item)
+        if blocker is not None:
+            raise BlockedError(
+                f"{target.describe()} is behind the modal {locate.popup_name(blocker)}; "
+                f"a {action} would go to the popup. Nothing was {done}.")
 
     def _check_enabled(self, target: Target, action: str) -> None:
         if not target.item.isEnabled():
@@ -688,6 +696,7 @@ class Probe(QObject):
         if ref:
             target = self._resolve_ref(ref)
             self._check_enabled(target, "key press")
+            self._check_not_blocked(target, "key press", "pressed")
             window = target.item.window()
             target.item.forceActiveFocus()
             result.update(target.summary())

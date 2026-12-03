@@ -137,7 +137,9 @@ press — topmost first in paint order, skipping hidden and disabled subtrees,
 `Flickable`s. (An item that rejects a press at run time, e.g. with
 `mouse.accepted = false` in `onPressed`, is assumed to take it.) If scrolling
 the target into view hid, destroyed or relabelled it (app code runs while
-scrolling), the action is refused too.
+scrolling), the action is refused too. `press KEY --ref @eN` is refused for a
+disabled target or one behind an open modal popup, like a click: a user could
+not give it keyboard focus either.
 
 A non-clickable `--text` match (a `Label` in a list row) is clicked through
 whatever handles clicks at that spot, and the output names it:

@@ -171,6 +171,23 @@ class TestEnsureVisible:
         assert app.cli("click", sign_in).returncode == 0
         assert app.eval("signInClicks") == 1
 
+    def test_key_press_on_a_ref_behind_a_modal_popup_is_refused(self, app: App):
+        tree = snapshot(app, "-i")
+        sign_in = ref_for(tree, "Sign In")
+        user = ref_for(tree, "Username")
+        assert app.cli("click", "--text", "Open Dialog").returncode == 0
+        for args in (("press", "Space", "--ref", sign_in), ("press", "Enter", "--ref", sign_in),
+                     ("fill", user, "x"), ("type", user, "x")):
+            proc = app.cli(*args)
+            assert proc.returncode == 1, (args, proc.stdout)
+            assert 'behind the modal Popup "confirmDialog"' in proc.stderr, (args, proc.stderr)
+        assert app.eval("signInClicks") == 0
+        assert app.cli("get", user, "text").stdout.strip() == ""
+        # A key press on a control inside the popup is fine.
+        close = ref_for(snapshot(app, "-i"), "Close Dialog")
+        assert app.cli("press", "Space", "--ref", close).returncode == 0
+        assert app.eval("dialogClicks") == 1
+
     def test_disabled_target_errors(self, app: App):
         other = ref_for(snapshot(app, "-i"), "Other Action")
         proc = app.cli("click", other)

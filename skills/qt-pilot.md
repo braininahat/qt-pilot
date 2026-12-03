@@ -109,6 +109,7 @@ qt-pilot type @e1 "hello"               # type without clearing (append)
 qt-pilot press Enter                    # press key
 qt-pilot press Tab                      # tab to next field
 qt-pilot press Ctrl+A                   # key with modifier
+qt-pilot press Space --ref @e4          # focus @e4, then press (refused if disabled or behind a modal)
 qt-pilot scroll down 300                # wheel-scroll at the window centre
 ```
 
