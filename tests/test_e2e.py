@@ -718,6 +718,24 @@ class TestProtocol:
         assert app.rpc("eval", expression="undefined")["result"] == {
             "result": None, "undefined": True}
 
+    def test_output_is_utf8_on_a_pipe_whatever_the_locale(self, app: App):
+        # Windows pipes default to the ANSI code page; a C locale without
+        # UTF-8 mode reproduces a non-UTF-8 pipe on any OS. Agents decode
+        # the CLI's pipes as UTF-8 (as App.cli does, strictly).
+        legacy = {"PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+                  "LC_ALL": "C", "LANG": "C"}
+        out = app.cli("eval", "'caf\\u00e9 \\u2014 \\u2713'", env=legacy)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout == "café — ✓\n"
+        keep = ref_for(snapshot(app, "-i"), "Keep Recording")
+        app.eval("recordPage = 1")
+        err = app.cli("click", keep, env=legacy)
+        assert err.returncode == 1
+        assert "— take a new snapshot" in err.stderr
+        # An explicit PYTHONIOENCODING is the user's choice and is kept.
+        chosen = app.cli("eval", "'caf\\u00e9'", env={**legacy, "PYTHONIOENCODING": "ascii"})
+        assert chosen.stdout == "caf\\xe9\n"
+
     def test_annotated_screenshot_legend_flags_offscreen(self, app: App, tmp_path):
         out = tmp_path / "shot.png"
         proc = app.cli("screenshot", str(out), "--annotate")

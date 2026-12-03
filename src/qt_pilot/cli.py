@@ -487,12 +487,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
-    # Labels can hold any Unicode; never crash on a console code page that
-    # cannot show a character (Windows pipes default to the ANSI code page).
+def _configure_output() -> None:
+    """Write UTF-8 to pipes and files, whatever the locale.
+
+    Labels can hold any Unicode, and messages use a few non-ASCII
+    characters. On a pipe Python otherwise uses the locale encoding — the
+    ANSI code page on Windows (before Python 3.15) — which the agents and
+    scripts reading qt-pilot's output do not expect; they decode UTF-8.
+    Consoles are left alone (Windows writes to them through the wide-char
+    API), and so is an explicit ``PYTHONIOENCODING``. Characters a stream
+    still cannot encode are backslash-escaped, never a crash.
+    """
+    explicit = bool(os.environ.get("PYTHONIOENCODING"))
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if not hasattr(stream, "reconfigure"):
+            continue
+        if explicit or stream.isatty():
             stream.reconfigure(errors="backslashreplace")
+        else:
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
+def main() -> None:
+    _configure_output()
     args = build_parser().parse_args()
     args.func(args)
 

@@ -36,6 +36,8 @@ def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(
         [str(SRC_DIR)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     env.pop("QT_PILOT_TIMEOUT", None)
+    # Exercise the CLI's own choice of output encoding, not the developer's.
+    env.pop("PYTHONIOENCODING", None)
     if extra:
         env.update(extra)
     return env

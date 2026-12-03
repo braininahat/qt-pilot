@@ -252,7 +252,9 @@ other than the target takes the click). `get` returns `{"value"}`, plus
 
 - **Host app**: PySide6 >= 6.6 (Qt Quick)
 - **CLI**: Python >= 3.10 (stdlib only, no extra dependencies)
-- Linux, Windows and macOS; nothing is POSIX-only.
+- Linux, Windows and macOS; nothing is POSIX-only. The CLI writes UTF-8 to pipes
+  and files on every platform, whatever the locale or Windows code page
+  (consoles get native Unicode); an explicit `PYTHONIOENCODING` overrides that.
 
 ## Development
 
