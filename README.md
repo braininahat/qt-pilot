@@ -74,7 +74,7 @@ nested); `wait` never blocks the GUI thread (see Waiting).
 | `press Key [--ref @ref]` | Press key (e.g., `Enter`, `Tab`, `Ctrl+A`) |
 | `scroll direction [amount]` | Wheel-scroll at the window centre |
 | `eval "expression"` | Evaluate QML/JS on root object |
-| `get @ref prop [--show-password]` | Read property from element (also through a stale-but-alive ref: the value is printed, a `note:` on stderr says why the ref no longer matches). A password field's content is printed masked unless `--show-password` is given (see Masked fields) |
+| `get @ref prop [--show-password]` | Read property from element (also through a stale-but-alive ref: the value is printed, a `note:` on stderr says why the ref no longer matches). A password field's content, or another item's property showing it, is printed masked unless `--show-password` is given (see Masked fields) |
 | `get-context Path.prop` | Read context property (service) |
 | `wait @ref \| ms \| --text T [--gone] [--timeout D]` | Wait for an element, visible text (or its disappearance), or a duration |
 | `status` | Connection and window info |
@@ -193,46 +193,74 @@ bars, and classes ending in those names), plus any item that accepts clicks
 through a `MouseArea` (left button accepted) or an enabled `TapHandler`. Items
 without text of their own are labelled by their descendants' text joined with
 `" | "` (a `MouseArea` that fills its parent uses the parent's text); at most 8
-parts, then `...`. A password field's content is never shown (see below).
+parts, then `...`. A password field's content is never shown, nor is any
+item's text that shows it (see below).
 
 ### Masked fields
 
 A `TextField` / `TextInput` whose `echoMode` is not `Normal` — `Password`,
 `NoEcho`, `PasswordEchoOnEdit` — is a masked field. Its content (`text`, and
 `displayText`, which a `PasswordEchoOnEdit` field shows in the clear while it
-is being edited) is never printed or logged unless you ask for it with
-`get --show-password`; wherever qt-pilot would show it, it shows a stand-in
-that says it is masked and how long the content is:
+is being edited) is not printed or logged by snapshots, actions, `wait` or
+`get` unless you ask for it with `get --show-password` (`eval` and
+`get-context` are the exceptions, see below); wherever qt-pilot would show
+it, it shows a stand-in that says it is masked and how long the content is:
 
 ```
 @e2 [TextField] "•••• (masked: Password field, 7 chars)" (20,108 360x40)
 filled @e2 [TextField] "Password" at (200,128) (masked Password field, now 7 chars) (field content verified)
 ```
 
+The content is masked where other items show it too. A component that wraps
+a password field usually exposes its text (`property alias text:
+field.text` — the shape of a `LabeledTextField`), and a label can be bound to
+it. Every text-like property (`text`, `placeholderText`, `title`, `label`,
+...) of any item is compared with the content of every masked field in the
+app's windows — hidden ones too (a page switched away, a closed popup): a
+value equal to a field's content (stripped, case-insensitively), or one that
+contains it when the content is at least 4 characters long, is replaced by a
+stand-in that says why:
+
+```
+@e5 [LabeledTextField] "•••• (masked: equals a Password field's content, 7 chars)" (20,90 360x61)
+[Text] "•••• (masked: contains a Password field's content, 19 chars)" (20,300)
+```
+
+A shorter content (1 to 3 characters, a password being typed) masks only
+text equal to it: masking every text containing it would mask most of the UI.
+
 - Everywhere: snapshots, the annotated screenshot legend, what an action says
-  it acted on, composite labels of a clickable row that holds the field,
-  `wait` output, and errors (a `fill` the field does not take reports
-  lengths, not text). An empty masked field shows its placeholder, like any
-  field.
-- Text matching (`--text`, `wait --text`) never compares a masked field's
-  content: it cannot be clicked, waited for or confirmed by guessing its
-  text. When masked fields with content were skipped, the no-match error,
-  the `wait` timeout and a `note:` on stderr say how many; target such a
-  field by `@ref`.
-- `get @ref text` (also `displayText`, `selectedText`, `preeditText`) prints
-  the stand-in, with a `note:` on stderr. `--show-password` prints the real
-  content instead; the note then says it was printed in the clear, and the
-  probe logs that it was revealed (never the value). On anything else the
-  flag changes nothing, and a note says so.
+  it acted on, composite labels of a clickable row that holds the field or a
+  wrapper, `wait` output, stale-ref notes, and errors and the probe's log of
+  them (a `fill` the field does not take reports lengths, not text). An
+  empty masked field shows its placeholder, like any field.
+- Text matching (`--text`, `wait --text`) never compares masked text — a
+  masked field's content, or an item's text that shows it: such an item is
+  never clicked, listed, or said to hold the text, so guessing the content
+  right gets the same answer as guessing it wrong. When masked items were
+  skipped, the no-match error, the `wait` timeout and a `note:` on stderr say
+  how many; target such an item by `@ref`. The text you pass to `--text` is
+  your own: errors repeat it, and so does the probe's log of a failed
+  request, so do not search for a real password.
+- `get @ref text` (also `displayText`, `selectedText`, `preeditText`) of a
+  masked field, and `get @ref <prop>` of any item whose value shows a masked
+  field's content (`get @loginWrapper text`), print the stand-in, with a
+  `note:` on stderr. `--show-password` prints the real value instead; the
+  note then says it was printed in the clear, and the probe logs that it was
+  revealed (never the value). On anything else the flag changes nothing, and
+  a note says so.
 - The echo mode is read each time (a "show password" toggle that switches a
   field to `Normal` shows its text from then on). If it cannot be read, the
   field is treated as masked (`masked: echoMode unreadable`) and a warning
   is logged.
-- `eval` is not masked: it prints whatever the expression returns.
-  `TextArea` / `TextEdit` have no echo mode and are never masked.
+- `eval` and `get-context` are not masked: they print whatever the
+  expression or the context property holds (a service that stores a typed
+  password prints it). `TextArea` / `TextEdit` have no echo mode and are
+  never masked.
 - A screenshot is the window's pixels and is not altered: a `Password` field
   shows its bullets there, but a `PasswordEchoOnEdit` field that is being
-  edited shows its content, as it does on screen.
+  edited shows its content, as it does on screen, and so does any label that
+  shows it.
 
 ### Waiting
 
@@ -281,13 +309,16 @@ target: `{"ok": true, "ref", "cls", "label", "x", "y", "visible_rect",
 "received_by"}` (`received_by` — `{"ref", "cls", "label"}` — only when an item
 other than the target takes the click); `fill` / `type_text` on a masked field
 add `"masked": {"echo_mode", "chars"}`. A text target's `match` is `{"index",
-"of", "folded", "undrawn", "masked"}`, `masked` counting the masked fields
-whose content was not searched; a `wait` for text adds `"masked"` when it is
-not 0. `get` (`ref`, `prop`, optional `show_password`) returns `{"value"}`,
-plus `"masked": "<echo mode>"` when the value is a masked field's stand-in or
-`"revealed": "<echo mode>"` when `show_password` returned its content, and
-`"stale": [reasons]` and `"ref_was"` when the ref no longer matches its snapshot
-(only a destroyed item is an error). Errors carry
+"of", "folded", "undrawn", "masked"}`, `masked` counting the masked items whose
+text was not searched (masked fields with content, and items whose text shows
+such a field's content); a `wait` for text adds `"masked"` when it is not 0.
+`get` (`ref`, `prop`, optional `show_password`) returns `{"value"}`, plus
+`"masked": "<echo mode>"` when the value is a stand-in or `"revealed": "<echo
+mode>"` when `show_password` returned the real value — with `"held": "equals"
+| "contains"` when that value is another item's property showing a masked
+field's content rather than the field's own — and `"stale": [reasons]` and
+`"ref_was"` when the ref no longer matches its snapshot (only a destroyed item
+is an error). Errors carry
 `{"code": -32000, "message", "data": {"kind"}}` where `kind` is one of
 `stale_ref`, `not_visible`, `blocked`, `disabled`, `not_clickable`, `no_match`,
 `ambiguous`, `target`, or a Python exception name. Unparseable lines get a

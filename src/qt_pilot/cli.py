@@ -210,8 +210,9 @@ def _describe(verb: str, r: dict) -> str:
 
 
 def _masked_note(count: int) -> None:
-    print(f"note: {count} masked field(s) (password / no-echo) were not searched: "
-          f"text matching never reads a masked field's content", file=sys.stderr)
+    print(f"note: {count} masked item(s) (password / no-echo fields, and items whose "
+          f"text shows such a field's content) were not searched: text matching never "
+          f"reads masked content", file=sys.stderr)
 
 
 # -- Subcommands ----------------------------------------------------------
@@ -312,12 +313,19 @@ def cmd_get(args: argparse.Namespace) -> None:
     result = _call(args, "get", **params)
     val = result.get("value")
     print(val if val is not None else "(null)")
+    mode = result.get("masked") or result.get("revealed")
+    held = result.get("held")
+    if held:
+        # Not the masked field itself: a value showing such a field's content.
+        what = (f"note: {args.prop} of {args.ref} {held} a masked ({mode}) field's "
+                f"content: it")
+    else:
+        what = f"note: {args.ref} is a masked ({mode}) field: its {args.prop}"
     if result.get("masked"):
-        print(f"note: {args.ref} is a masked ({result['masked']}) field: its {args.prop} "
-              f"is not printed; pass --show-password to print it", file=sys.stderr)
+        print(f"{what} is not printed; pass --show-password to print it", file=sys.stderr)
     elif result.get("revealed"):
-        print(f"note: {args.ref} is a masked ({result['revealed']}) field: its {args.prop} "
-              f"is printed in the clear because --show-password was given", file=sys.stderr)
+        print(f"{what} is printed in the clear because --show-password was given",
+              file=sys.stderr)
     elif args.show_password:
         print(f"note: --show-password changed nothing: {args.prop} of {args.ref} is "
               f"not a masked field's content", file=sys.stderr)
@@ -495,8 +503,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--show-password", action="store_true",
                    help="print a masked field's content (text, displayText, "
                         "selectedText, preeditText of a TextField/TextInput whose "
-                        "echoMode is Password, NoEcho or PasswordEchoOnEdit) in the "
-                        "clear; without it, that content is printed masked")
+                        "echoMode is Password, NoEcho or PasswordEchoOnEdit), or a "
+                        "property of another item that shows such content (a "
+                        "wrapper's text aliasing the field's), in the clear; "
+                        "without it, that value is printed masked")
     p.set_defaults(func=cmd_get)
 
     # get-context

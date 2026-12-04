@@ -706,6 +706,15 @@ def masked(mode: str, chars: int) -> str:
     return f"•••• (masked: {mode} field, {chars} chars)"
 
 
+def held(how: str, mode: str, chars: int) -> str:
+    """The stand-in for text that shows a masked field's content."""
+    return f"•••• (masked: {how} a {mode} field's content, {chars} chars)"
+
+
+MASKED_ITEMS = ("masked item(s) (password / no-echo fields, and items whose text shows "
+                "such a field's content)")
+
+
 class TestMaskedFields:
     def test_password_content_is_masked_everywhere_it_would_be_echoed(self, app: App, tmp_path):
         mark = len(app.log())
@@ -806,28 +815,27 @@ class TestMaskedFields:
             proc = app.cli(*args)
             assert proc.returncode == 1, (args, proc.stdout)
             assert "no visible item" in proc.stderr, (args, proc.stderr)
-            assert ("masked field(s) (password / no-echo) were not searched"
-                    in proc.stderr), (args, proc.stderr)
+            assert f"{MASKED_ITEMS} were not searched" in proc.stderr, (args, proc.stderr)
             assert "[TextField]" not in proc.stderr, (args, proc.stderr)
         resp = app.rpc("click", text="hunter2")
         assert resp["error"]["data"]["kind"] == "no_match"
         waited = app.cli("wait", "--text", "hunter2", "--timeout", "200ms")
         assert waited.returncode == 1
-        assert "masked field(s) (password / no-echo) not searched" in waited.stderr
+        assert f"{MASKED_ITEMS} not searched" in waited.stderr
         gone = app.cli("wait", "--text", "hunter2", "--gone", "--timeout", "200ms")
         assert gone.returncode == 0, gone.stderr
         assert "were not searched" in gone.stderr
         # A match elsewhere still says the masked fields were not searched.
         other = app.cli("click", "--text", "Remove A")
         assert other.returncode == 0, other.stderr
-        assert "note: 2 masked field(s) (password / no-echo) were not searched" in other.stderr
+        assert f"note: 2 {MASKED_ITEMS} were not searched" in other.stderr
         # An empty masked field matches on its placeholder, like any field.
         pin = app.cli("click", "--text", "PIN")
         assert pin.returncode == 0, pin.stderr
         assert '[TextField] "PIN" (text match 1 of 1)' in pin.stdout
         # Logged too. (The queries above are echoed in the probe's log of
         # the failed requests: they are the caller's text, not the field's.)
-        assert "text target: 2 masked field(s) (password / no-echo) not searched" in app.log()[mark:]
+        assert f"text target: 2 {MASKED_ITEMS} not searched" in app.log()[mark:]
 
     def test_echo_mode_is_read_live(self, app: App):
         app.eval("fixture = 1")
@@ -852,6 +860,121 @@ class TestMaskedFields:
         assert proc.returncode == 0, proc.stderr
         assert "opensesame" not in proc.stdout + proc.stderr
         assert app.eval("savedKeyClicks") == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. A masked field's content shown by other items (aliases, bindings)
+# ---------------------------------------------------------------------------
+
+class TestMaskedContentShownElsewhere:
+    def test_wrapper_aliasing_a_password_field_is_masked_everywhere(self, app: App, tmp_path):
+        # The shape of the app's login password: a LabeledTextField (a
+        # "...TextField" class, so a control) whose `text` aliases the
+        # password field inside it.
+        mark = len(app.log())
+        app.eval("fixture = 2")
+        tree = snapshot(app, "-i")
+        wrapper = ref_for(tree, "Login password", cls="LabeledTextField")
+        field = ref_for(tree, "Enter your password", cls="TextField")
+        assert app.cli("fill", field, "zebra42").returncode == 0
+        stand_in = held("equals", "Password", 7)
+        for tree in (snapshot(app), snapshot(app, "-i")):
+            assert "zebra42" not in tree
+            assert f'[LabeledTextField] "{stand_in}"' in tree, tree
+        shot = app.cli("screenshot", str(tmp_path / "shot.png"), "--annotate")
+        assert shot.returncode == 0, shot.stderr
+        assert "zebra42" not in shot.stdout
+        assert f'LabeledTextField "{stand_in}"' in shot.stdout
+        # By objectName, and through the ref issued before the fill (stale
+        # now: its label changed, and the note says to what).
+        for ref in ("@loginWrap", wrapper):
+            got = app.cli("get", ref, "text")
+            assert got.returncode == 0, got.stderr
+            assert got.stdout == stand_in + "\n"
+            assert (f"note: text of {ref} equals a masked (Password) field's content: "
+                    f"it is not printed; pass --show-password to print it") in got.stderr
+            assert "zebra42" not in got.stderr
+        assert app.rpc("get", ref="@loginWrap", prop="text")["result"] == {
+            "value": stand_in, "masked": "Password", "held": "equals"}
+        shown = app.cli("get", "@loginWrap", "text", "--show-password")
+        assert shown.returncode == 0, shown.stderr
+        assert shown.stdout == "zebra42\n"
+        assert ("note: text of @loginWrap equals a masked (Password) field's content: it "
+                "is printed in the clear because --show-password was given") in shown.stderr
+        log = app.log()[mark:]
+        assert "field's content because show_password was given" in log  # the reveal...
+        assert "zebra42" not in log                                       # ...not the value
+
+    def test_a_right_guess_gets_the_same_answer_as_a_wrong_one(self, app: App):
+        # Wrappers (a LabeledTextField, a TapHandler item, a layout inside a
+        # clickable card) whose `text` is a password: text matching must not
+        # click them, list them or say they hold the text — or it confirms
+        # a guess of the password.
+        app.eval("fixture = 2")
+        tree = snapshot(app, "-i")
+        for placeholder in ("Enter your password", "Tap password", "Key"):
+            fill = app.cli("fill", ref_for(tree, placeholder, cls="TextField"), "zebra42")
+            assert fill.returncode == 0, fill.stderr
+        for right, wrong, extra in (("zebra42", "zebra43", ()),
+                                    ("zebra", "zebrx", ("--contains",))):
+            for verb in ("click", "scroll-to"):
+                hit = app.cli(verb, "--text", right, *extra)
+                miss = app.cli(verb, "--text", wrong, *extra)
+                assert hit.returncode == miss.returncode == 1, (hit.stdout, miss.stdout)
+                assert hit.stdout == miss.stdout == ""
+                assert hit.stderr.replace(right, "<q>") == miss.stderr.replace(wrong, "<q>")
+                assert f"{MASKED_ITEMS} were not searched" in hit.stderr
+                assert "holds it in its" not in hit.stderr
+        waits = [app.cli("wait", "--text", q, "--timeout", "200ms") for q in ("zebra42", "zebra43")]
+        assert [w.returncode for w in waits] == [1, 1]
+        assert waits[0].stderr.replace("zebra42", "<q>") == waits[1].stderr.replace("zebra43", "<q>")
+        assert f"{MASKED_ITEMS} not searched" in waits[0].stderr
+        assert app.eval("tapWrapTaps") == 0
+        assert app.eval("cardWrapClicks") == 0
+
+    def test_clickable_card_label_masks_the_wrapper_inside_it(self, app: App, tmp_path):
+        app.eval("fixture = 2")
+        key = ref_for(snapshot(app, "-i"), "Key", cls="TextField")
+        assert app.cli("fill", key, "zebra42").returncode == 0
+        tree = snapshot(app, "-i")
+        assert "zebra42" not in tree
+        assert f'[MouseArea] "{held("equals", "Password", 7)} | Card key | ' in tree, tree
+        shot = app.cli("screenshot", str(tmp_path / "shot.png"), "--annotate")
+        assert "zebra42" not in shot.stdout
+
+    def test_refusing_a_disabled_wrapper_never_echoes_its_content(self, app: App):
+        mark = len(app.log())
+        app.eval("fixture = 2")
+        app.eval("lockWith('tiger99')")
+        stand_in = held("equals", "Password", 7)
+        fill = app.cli("fill", "@disabledWrap", "x")
+        assert fill.returncode == 1, fill.stdout
+        assert f'"{stand_in}" is disabled' in fill.stderr, fill.stderr
+        got = app.cli("get", "@disabledWrap", "text")
+        assert got.stdout == stand_in + "\n"
+        log = app.log()[mark:]
+        assert "fill failed (disabled): @disabledWrap" in log
+        for out in (fill.stdout + fill.stderr, got.stdout + got.stderr, log):
+            assert "tiger99" not in out
+
+    def test_text_bound_to_a_hidden_or_closed_field_is_masked(self, app: App):
+        # A label repeating a hidden page's password field, and a longer
+        # text holding a closed popup's: neither field is on screen, their
+        # content still is.
+        app.eval("fixture = 2")
+        app.eval("setPassword('hunter2')")
+        app.eval("setVaultKey('walrus77')")
+        tree = snapshot(app)
+        assert "hunter2" not in tree and "walrus77" not in tree
+        assert f'[Text] "{held("equals", "Password", 7)}"' in tree, tree
+        vault = held("contains", "Password", 19)       # "Vault key: walrus77"
+        assert f'[Text] "{vault}"' in tree, tree
+        proc = app.cli("click", "--text", "Vault key", "--contains")
+        assert proc.returncode == 1, proc.stdout
+        assert f"{MASKED_ITEMS} were not searched" in proc.stderr
+        got = app.cli("get", "@vaultText", "text")
+        assert got.stdout == vault + "\n"
+        assert "contains a masked (Password) field's content" in got.stderr
 
 
 # ---------------------------------------------------------------------------

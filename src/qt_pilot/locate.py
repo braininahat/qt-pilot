@@ -7,12 +7,13 @@ works on live ``QQuickItem`` wrappers. Nothing is platform specific.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterator
 
 from PySide6.QtCore import QMetaObject, QObject, QPointF, QRectF, Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlContext, QQmlEngine, QQmlExpression
-from PySide6.QtQuick import QQuickItem
+from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtWidgets import QApplication
 from shiboken6 import getCppPointer, isValid
 
@@ -137,9 +138,22 @@ MASK_BULLETS = "••••"
 # Properties of a single-line field that hold its content, or show it (a
 # PasswordEchoOnEdit field's displayText while it is being edited).
 CONTENT_PROPS = frozenset({"text", "displayText", "selectedText", "preeditText"})
-# The "property" own_text() names for a masked field's stand-in text: it is
-# not the field's content, and text search never matches against it.
+# The "property" own_text() names for a stand-in text — a masked field's, or
+# that of an item showing a masked field's content (see ``held_secret``): it
+# is not the item's text, and text search never matches against it.
 MASKED_PROP = "text (masked)"
+# A masked field's content shown by another item — a wrapper whose `text` is
+# an alias of the field's (`property alias text: field.text`), a binding that
+# mirrors it, a label that repeats it — is masked there too. A text-like value
+# equal to a masked field's content (both stripped and case-folded) is masked
+# whatever its length; a value that contains the content is masked when the
+# content has at least this many characters (a shorter one, a password being
+# typed, would mask most of the UI).
+HELD_MIN_CHARS = 4
+
+# What ``masked_contents()`` returns: the content (stripped, case-folded) of
+# every masked field that has content -> that field's echo mode.
+Secrets = dict[str, str]
 
 
 def echo_mode(item: QQuickItem) -> str | None:
@@ -188,6 +202,100 @@ def mask(mode: str, chars: int) -> str:
     return f"{MASK_BULLETS} (masked: {what}, {chars} char{'' if chars == 1 else 's'})"
 
 
+def mask_held(how: str, mode: str, chars: int | None = None) -> str:
+    """What is shown instead of a value that ``how`` ("equals" / "contains")
+    a masked field's content: it says it is masked, and why."""
+    whose = ("an echoMode-unreadable field" if mode == ECHO_UNREADABLE
+             else f"a {mode} field")
+    size = "" if chars is None else f", {chars} char{'' if chars == 1 else 's'}"
+    return f"{MASK_BULLETS} (masked: {how} {whose}'s content{size})"
+
+
+def held_secret(value: str, secrets: Secrets) -> tuple[str, str] | None:
+    """Whether ``value`` shows a masked field's content (see ``HELD_MIN_CHARS``).
+
+    Returns ``("equals", mode)`` or ``("contains", mode)`` — ``mode`` being
+    the echo mode of a field holding that content — or None.
+    """
+    folded = value.strip().casefold()
+    if not folded:
+        return None
+    mode = secrets.get(folded)
+    if mode is not None:
+        return "equals", mode
+    for content, mode in secrets.items():
+        if len(content) >= HELD_MIN_CHARS and content in folded:
+            return "contains", mode
+    return None
+
+
+def masked_label(value: str | None, secrets: Secrets) -> str | None:
+    """``value`` as it may be printed: ``mask_held(...)`` if it shows a
+    masked field's content, else unchanged."""
+    if not value:
+        return value
+    held = held_secret(value, secrets)
+    return mask_held(*held, len(value.strip())) if held is not None else value
+
+
+def _quick_windows(item: QQuickItem | None) -> list[QQuickWindow]:
+    """Every Qt Quick window of the app, and ``item``'s window."""
+    windows = [w for w in QGuiApplication.topLevelWindows() if isinstance(w, QQuickWindow)]
+    own = item.window() if item is not None and isValid(item) else None
+    if own is not None and all(item_key(w) != item_key(own) for w in windows):
+        windows.append(own)
+    return windows
+
+
+def _window_items(window: QQuickWindow) -> Iterator[QQuickItem]:
+    """Every item of ``window``, shown or not, each once: its visual tree
+    (view delegates are only there) and its QObject tree (the content of a
+    closed Popup is only there).
+
+    Walked with ``childItems()`` / ``children()``, never ``findChildren()``:
+    that makes the window's Python wrapper the parent of every wrapper it
+    returns, and PySide invalidates the window's wrapper from time to time
+    (see ``Probe._window``), taking all of those with it — the probe's refs
+    would then read as destroyed and miss being hidden.
+    """
+    seen: set[int] = set()
+    stack: list[QObject] = [window.contentItem(), *window.children()]
+    while stack:
+        node = stack.pop()
+        if not isValid(node):
+            continue
+        key = item_key(node)  # type: ignore[arg-type]
+        if key in seen:
+            continue
+        seen.add(key)
+        if isinstance(node, QQuickItem):
+            yield node
+            stack.extend(node.childItems())
+        stack.extend(node.children())
+
+
+def masked_contents(item: QQuickItem | None = None) -> Secrets:
+    """Content of every masked field that has content, in every Qt Quick
+    window of the app (and ``item``'s window).
+
+    Hidden fields count — a closed popup's, a page switched away: their
+    content can still be shown by a visible item bound to it. Callers that
+    read many items collect this once and pass it on.
+    """
+    secrets: Secrets = {}
+    for window in _quick_windows(item):
+        for node in _window_items(window):
+            if not node.inherits("QQuickTextInput"):
+                continue
+            mode = echo_mode(node)
+            if not is_masked_mode(mode):
+                continue
+            content = (node.property("text") or "").strip().casefold()
+            if content:
+                secrets.setdefault(content, mode)  # type: ignore[arg-type]
+    return secrets
+
+
 def _enum_value(val: object) -> int:
     return val.value if hasattr(val, "value") else int(val)  # type: ignore[arg-type]
 
@@ -200,12 +308,16 @@ _TEXT_INPUT_PROPS = ("displayText",) + tuple(
 _MASKED_INPUT_PROPS = tuple(p for p in TEXT_PROPS if p not in CONTENT_PROPS)
 
 
-def own_text(item: QQuickItem) -> tuple[str | None, str | None]:
+def own_text(item: QQuickItem, secrets: Secrets | None = None,
+             ) -> tuple[str | None, str | None]:
     """First non-empty text-like property and its name.
 
     A masked field (see ``echo_mode``) with content returns ``mask(...)`` —
     never its content, nor its displayText (a PasswordEchoOnEdit field shows
     its content while it is being edited) — under the name ``MASKED_PROP``.
+    Any other value that shows a masked field's content (see
+    ``held_secret``) returns ``mask_held(...)``, also under ``MASKED_PROP``.
+    ``secrets`` is ``masked_contents()``, collected here when not given.
     """
     if item.inherits("QQuickTextInput"):
         mode = echo_mode(item)
@@ -226,6 +338,11 @@ def own_text(item: QQuickItem) -> tuple[str | None, str | None]:
             # so it is not text: nothing is lost by moving on.
             continue
         if val and isinstance(val, str) and val.strip():
+            if secrets is None:
+                secrets = masked_contents(item)
+            held = held_secret(val, secrets)
+            if held is not None:
+                return mask_held(*held, len(val.strip())), MASKED_PROP
             return val.strip(), prop
     return None, None
 
@@ -248,8 +365,10 @@ def handler_kind(item: QQuickItem) -> str | None:
 
 
 def descendant_texts(item: QQuickItem, skip: QQuickItem | None = None,
-                     limit: int = LABEL_MAX_PARTS) -> list[str]:
-    """Visible text of ``item``'s descendants in tree order.
+                     limit: int = LABEL_MAX_PARTS, secrets: Secrets | None = None,
+                     ) -> list[str]:
+    """Visible text of ``item``'s descendants in tree order (as ``own_text``
+    gives it: masked content stays masked).
 
     A descendant repeating its nearest text-bearing ancestor's text (a
     Button's inner label) is not repeated. At most ``limit`` texts are
@@ -258,6 +377,7 @@ def descendant_texts(item: QQuickItem, skip: QQuickItem | None = None,
     page would otherwise read the entire page on every snapshot).
     """
     out: list[str] = []
+    known = masked_contents(item) if secrets is None else secrets
 
     def walk(node: QQuickItem, parent_text: str | None) -> bool:
         for child in node.childItems():
@@ -265,7 +385,7 @@ def descendant_texts(item: QQuickItem, skip: QQuickItem | None = None,
                 continue
             if not isValid(child) or not is_shown(child):
                 continue
-            text, _ = own_text(child)
+            text, _ = own_text(child, known)
             if text and text != parent_text:
                 if len(out) == limit:
                     out.append(LABEL_MORE)
@@ -285,7 +405,7 @@ def _fills_parent(item: QQuickItem, parent: QQuickItem) -> bool:
             and abs(item.height() - parent.height()) < 1)
 
 
-def describe(item: QQuickItem) -> Desc:
+def describe(item: QQuickItem, secrets: Secrets | None = None) -> Desc:
     """Class, display text, identity label and click-handler kind of an item.
 
     Identity label rules (used to detect that a ref no longer means what it
@@ -300,25 +420,32 @@ def describe(item: QQuickItem) -> Desc:
       of their visible descendants joined with " | " — and, for a MouseArea
       with no text of its own that exactly fills its parent (the usual
       ``MouseArea { anchors.fill: parent }`` delegate), the parent's.
+
+    Text and label never hold a masked field's content: it is masked as in
+    ``own_text``. ``secrets`` is ``masked_contents()``, collected here when
+    not given.
     """
+    if secrets is None:
+        secrets = masked_contents(item)
     cls = display_cls(item)
     kind = handler_kind(item)
-    text, prop = own_text(item)
+    text, prop = own_text(item, secrets)
 
     if is_text_input(item):
         placeholder = item.property("placeholderText")
-        label = placeholder.strip() if isinstance(placeholder, str) and placeholder.strip() else None
+        label = (masked_label(placeholder.strip(), secrets)
+                 if isinstance(placeholder, str) and placeholder.strip() else None)
     elif prop in STATE_PROPS:
         label = None
     else:
         label = text
 
     if text is None and kind is not None:
-        parts = descendant_texts(item)
+        parts = descendant_texts(item, secrets=secrets)
         parent = item.parentItem()
         if (not parts and kind == "MouseArea" and parent is not None
                 and _fills_parent(item, parent)):
-            parts = descendant_texts(parent, skip=item)
+            parts = descendant_texts(parent, skip=item, secrets=secrets)
         if parts:
             label = LABEL_SEPARATOR.join(parts)
             text = label
@@ -700,15 +827,19 @@ class TextSearch:
     non-clickable items that hold the text in a property (``title``,
     ``label``, ...) that neither they nor any descendant draw: the text is
     not on screen, so they are not candidates — they are reported so the
-    caller can say why they were skipped. ``masked`` counts masked fields
-    with content (see ``echo_mode``): their content is never compared with
-    the query, so the caller can say they were not searched.
+    caller can say why they were skipped. ``masked`` counts the items whose
+    text is masked — masked fields with content (see ``echo_mode``) and items
+    showing such a field's content (see ``held_secret``): their text is never
+    compared with the query, so the caller can say they were not searched.
+    ``secrets`` is the ``masked_contents()`` the search used, for the caller
+    to describe the matches with.
     """
 
     matches: list[TextMatch]
     folded: int
     undrawn: list[TextMatch]
     masked: int = 0
+    secrets: Secrets = field(default_factory=dict)
 
 
 # Items that draw their own text. A non-clickable item of any other class
@@ -738,6 +869,10 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
     substring match. A masked field (password, no-echo) never matches on its
     content: with content it is not compared at all (only counted, as
     ``masked``); without, its placeholder is compared like any other field's.
+    Nor does any item whose text shows a masked field's content (a wrapper
+    aliasing the field's ``text``, a label bound to it): it is counted as
+    ``masked`` too, never compared, never listed — so whether a query
+    guesses masked content right or wrong, the result is the same.
 
     A clickable item matches on any text property (a Button's ``text``, a
     TextField's placeholder). A non-clickable item matches only if it draws
@@ -761,8 +896,9 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
     raw: list[TextMatch] = []
     containers: list[TextMatch] = []
     masked = 0
+    secrets = masked_contents(root)
     for item in _walk_shown(root):
-        text, prop = own_text(item)
+        text, prop = own_text(item, secrets)
         if text is None:
             continue
         if prop == MASKED_PROP:
@@ -771,7 +907,7 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
         hit = (needle.lower() in text.lower()) if contains else (text == needle)
         if not hit:
             continue
-        m = TextMatch(item=item, desc=describe(item), text=text,
+        m = TextMatch(item=item, desc=describe(item, secrets), text=text,
                       rect=scene_rect(item), prop=prop or "text")
         if m.desc.kind is None and not draws_text(item):
             containers.append(m)
@@ -799,4 +935,5 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
             continue
         kept.append(m)
     kept.sort(key=lambda m: (round(m.rect.y()), round(m.rect.x())))
-    return TextSearch(matches=kept, folded=folded, undrawn=undrawn, masked=masked)
+    return TextSearch(matches=kept, folded=folded, undrawn=undrawn, masked=masked,
+                      secrets=secrets)

@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from PySide6.QtCore import (
@@ -45,6 +45,17 @@ log = logging.getLogger(__name__)
 DEFAULT_WAIT_TIMEOUT_MS = 5000
 WAIT_POLL_MS = 50
 _AUTO_REF = re.compile(r"^@e\d+$")
+# What a text search's ``masked`` count counts (see locate.find_text).
+MASKED_ITEMS = ("masked item(s) (password / no-echo fields, and items whose text "
+                "shows such a field's content)")
+
+
+def _entry_name(entry: RefEntry) -> str:
+    """``entry.describe()``, with the label the ref was issued for masked if
+    it shows a masked field's content now (it may not have back then)."""
+    obj = entry.obj if entry.obj is not None and isValid(entry.obj) else None
+    label = locate.masked_label(entry.label, locate.masked_contents(obj))  # type: ignore[arg-type]
+    return replace(entry, label=label).describe()
 
 
 @dataclass
@@ -154,7 +165,8 @@ class Probe(QObject):
 
         window_rect = QRectF(0, 0, window.width(), window.height())
         errors: list[str] = []
-        self._walk_item(content, 0, interactive_only, lines, window_rect, errors)
+        secrets = locate.masked_contents(content)
+        self._walk_item(content, 0, interactive_only, lines, window_rect, errors, secrets)
         if errors:
             lines.append(f"[{len(errors)} item(s) could not be read: see the "
                          f"[error] lines above]")
@@ -182,7 +194,8 @@ class Probe(QObject):
             self._registry.mark_gone(key, "the item was hidden")
 
     def _walk_item(self, item: QQuickItem, depth: int, interactive_only: bool,
-                   lines: list[str], clip: QRectF, errors: list[str]) -> None:
+                   lines: list[str], clip: QRectF, errors: list[str],
+                   secrets: locate.Secrets) -> None:
         # The walk runs on the GUI thread without processing events, so
         # nothing can be deleted under it: a failure here is a real problem
         # reading the item, and it is reported rather than skipped.
@@ -191,7 +204,7 @@ class Probe(QObject):
 
         indent = "  " * depth
         try:
-            desc = locate.describe(item)
+            desc = locate.describe(item, secrets)
             scene_rect = locate.scene_rect(item)
         except Exception as exc:  # noqa: BLE001 - reported, walk continues
             cls = item.metaObject().className()
@@ -199,7 +212,8 @@ class Probe(QObject):
             log.warning("qt-pilot: cannot read %s: %s", cls, exc)
             lines.append(f"{indent}[{cls}] [error: cannot read item: {exc}]")
             for child in item.childItems():
-                self._walk_item(child, depth + 1, interactive_only, lines, clip, errors)
+                self._walk_item(child, depth + 1, interactive_only, lines, clip, errors,
+                                secrets)
             return
         vis = scene_rect.intersected(clip)
         if vis.isEmpty():
@@ -235,7 +249,8 @@ class Probe(QObject):
 
         child_clip = clip.intersected(scene_rect) if locate.clips_children(item) else clip
         for child in item.childItems():
-            self._walk_item(child, depth + 1, interactive_only, lines, child_clip, errors)
+            self._walk_item(child, depth + 1, interactive_only, lines, child_clip, errors,
+                            secrets)
 
     # ------------------------------------------------------------------
     # Screenshot
@@ -297,6 +312,7 @@ class Probe(QObject):
     # ------------------------------------------------------------------
 
     def _entry_problems(self, entry: RefEntry, require_shown: bool = True,
+                        secrets: locate.Secrets | None = None,
                         ) -> tuple[QQuickItem | None, Desc | None, list[str]]:
         """What no longer holds for a ref's binding, as reasons.
 
@@ -305,6 +321,7 @@ class Probe(QObject):
         The first reason is "destroyed" or the sticky ``gone`` mark (hidden or
         recycled since the snapshot, even if back now), then any current
         mismatch: not shown (when ``require_shown``), label, delegate row.
+        ``secrets`` (``locate.masked_contents()``) is collected when not given.
         """
         obj = entry.obj
         if entry.destroyed or obj is None or not isValid(obj):
@@ -318,7 +335,7 @@ class Probe(QObject):
             reasons.append(f"{entry.gone} after that snapshot ({now})")
         elif require_shown and not shown:
             reasons.append("the item is no longer visible")
-        desc = locate.describe(item)
+        desc = locate.describe(item, secrets)
         if desc.cls != entry.cls or desc.label != entry.label:
             now = f'"{desc.label}"' if desc.label else "(no label)"
             reasons.append(f"its label is now {now}")
@@ -333,7 +350,7 @@ class Probe(QObject):
         item, desc, reasons = self._entry_problems(entry, require_shown)
         if reasons:
             raise StaleRefError(
-                f"stale ref {entry.describe()} (from snapshot {entry.generation}): "
+                f"stale ref {_entry_name(entry)} (from snapshot {entry.generation}): "
                 f"{'; '.join(reasons)} — take a new snapshot")
         return item, desc  # type: ignore[return-value]
 
@@ -396,7 +413,8 @@ class Probe(QObject):
                 return
             self._walk_for_object_name(child, name, found)
 
-    def _live_ref(self, item: QQuickItem, desc: Desc) -> str | None:
+    def _live_ref(self, item: QQuickItem, desc: Desc,
+                  secrets: locate.Secrets | None = None) -> str | None:
         """The ref that currently names ``item`` *as it is now*, if any."""
         ref = self._registry.current_ref(locate.item_key(item))
         if ref is None:
@@ -404,7 +422,7 @@ class Probe(QObject):
         entry = self._registry.resolve(ref)
         if entry is None or entry.obj is not item:
             return None
-        if self._entry_problems(entry)[2]:
+        if self._entry_problems(entry, secrets=secrets)[2]:
             return None  # issued for what the item was earlier: not this element now
         return ref
 
@@ -418,8 +436,9 @@ class Probe(QObject):
         return (f"  [{m.desc.cls}] holds it in its {m.prop} property but does not draw it "
                 f"(at ({int(r.x())},{int(r.y())} {int(r.width())}x{int(r.height())}))")
 
-    def _candidate_line(self, index: int, m: locate.TextMatch) -> str:
-        ref = self._live_ref(m.item, m.desc)
+    def _candidate_line(self, index: int, m: locate.TextMatch,
+                        secrets: locate.Secrets) -> str:
+        ref = self._live_ref(m.item, m.desc, secrets)
         vis, _ = locate.visible_rect(m.item)
         flags = []
         if ref:
@@ -439,15 +458,13 @@ class Probe(QObject):
     def _masked_note(search: locate.TextSearch) -> str:
         if not search.masked:
             return ""
-        return (f"\n{search.masked} masked field(s) (password / no-echo) were not "
-                f"searched: text matching never reads a masked field's content "
-                f"(target one by @ref)")
+        return (f"\n{search.masked} {MASKED_ITEMS} were not searched: text matching "
+                f"never reads masked content (target one by @ref)")
 
     @staticmethod
     def _log_masked_skip(what: str, count: int) -> None:
         if count:
-            log.info("qt-pilot: %s: %d masked field(s) (password / no-echo) not searched",
-                     what, count)
+            log.info("qt-pilot: %s: %d %s not searched", what, count, MASKED_ITEMS)
 
     def _resolve_text(self, text: str, nth: int | None, contains: bool) -> Target:
         if not text or not text.strip():
@@ -456,6 +473,7 @@ class Probe(QObject):
         self._log_masked_skip("text target", search.masked)
         matches = search.matches
         how = "containing" if contains else "with text exactly"
+        secrets = search.secrets
         if not matches:
             near = self._text_matches(text, True).matches if not contains else []
             msg = f'no visible item {how} "{text}"'
@@ -466,12 +484,14 @@ class Probe(QObject):
                         + "\n".join(self._undrawn_line(m) for m in search.undrawn[:10]))
             if near:
                 msg += ("\nitems containing it (use --contains, or the exact text):\n"
-                        + "\n".join(self._candidate_line(i, m) for i, m in enumerate(near[:10], 1)))
+                        + "\n".join(self._candidate_line(i, m, secrets)
+                                    for i, m in enumerate(near[:10], 1)))
             elif not search.undrawn:
                 msg += (" (ListView delegates outside the viewport may not exist "
                         "yet: scroll the list first)")
             raise NoMatchError(msg + self._masked_note(search))
-        listing = "\n".join(self._candidate_line(i, m) for i, m in enumerate(matches, 1))
+        listing = "\n".join(self._candidate_line(i, m, secrets)
+                            for i, m in enumerate(matches, 1))
         if nth is None:
             if len(matches) > 1:
                 raise AmbiguousError(
@@ -486,7 +506,7 @@ class Probe(QObject):
                     f'{how} "{text}":\n{listing}' + self._masked_note(search))
             index = nth
         m = matches[index - 1]
-        ref = self._live_ref(m.item, m.desc)
+        ref = self._live_ref(m.item, m.desc, secrets)
         return Target(item=m.item, desc=m.desc, ref=ref,
                       match={"index": index, "of": len(matches), "folded": search.folded,
                              "undrawn": len(search.undrawn), "masked": search.masked})
@@ -734,11 +754,16 @@ class Probe(QObject):
         if locate.is_text_input(item):
             actual = item.property("text")
             if actual != text:
+                held = locate.held_secret(actual or "", locate.masked_contents(item))
                 if locate.is_masked_mode(mode):
                     # Neither the field's content nor the text typed into
                     # it is echoed back for a masked field.
                     detail = (f"it holds {len(actual or '')} characters, "
                               f"expected {len(text)} (masked {mode} field)")
+                elif held is not None:
+                    # A field that shows another masked field's content.
+                    detail = (f"it holds {locate.mask_held(*held, len(actual))}, "
+                              f"expected {len(text)} characters")
                 else:
                     detail = f"it holds {actual!r}, expected {text!r}"
                 raise TargetError(
@@ -856,8 +881,12 @@ class Probe(QObject):
         The content of a masked field (echoMode Password, NoEcho,
         PasswordEchoOnEdit) — ``text``, ``displayText``, ``selectedText``,
         ``preeditText`` — is returned masked, with ``"masked"`` naming the
-        echo mode, unless ``show_password`` is given; then it is returned as
+        echo mode, unless ``show_password`` is true; then it is returned as
         is, with ``"revealed"`` naming the echo mode, and the reveal is logged.
+        Any other property of any item whose value shows a masked field's
+        content (a wrapper's ``text`` aliasing the field's; see
+        ``locate.held_secret``) is treated the same way, with ``"held"``
+        ("equals" / "contains") added.
         """
         entry = self._registry.resolve(ref) if isinstance(ref, str) else None
         if entry is None:
@@ -866,28 +895,40 @@ class Probe(QObject):
         item, _desc, reasons = self._entry_problems(entry, require_shown=False)
         if item is None:
             raise StaleRefError(
-                f"stale ref {entry.describe()} (from snapshot {entry.generation}): "
+                f"stale ref {_entry_name(entry)} (from snapshot {entry.generation}): "
                 f"the item was destroyed — take a new snapshot")
-        out = self._read_prop(item, prop, show_password, entry.describe())
+        out = self._read_prop(item, prop, show_password, _entry_name(entry))
         if reasons:
             out["stale"] = reasons
-            out["ref_was"] = f"{entry.describe()} (from snapshot {entry.generation})"
+            out["ref_was"] = f"{_entry_name(entry)} (from snapshot {entry.generation})"
         return out
 
     @staticmethod
     def _read_prop(item: QQuickItem, prop: str, show_password: bool, what: str) -> dict:
         mode = locate.echo_mode(item) if prop in locate.CONTENT_PROPS else None
-        if not locate.is_masked_mode(mode):
-            return {"value": _json_safe(item.property(prop))}
-        value = item.property(prop)
+        if locate.is_masked_mode(mode):
+            value = item.property(prop)
+            if show_password:
+                log.info("qt-pilot: get %s %s: returning the content of a masked (%s) "
+                         "field because show_password was given", what, prop, mode)
+                return {"value": _json_safe(value), "revealed": mode}
+            log.info("qt-pilot: get %s %s: masked (%s field; show_password not given)",
+                     what, prop, mode)
+            return {"value": locate.mask(mode, len(value or "")),  # type: ignore[arg-type]
+                    "masked": mode}
+        value = _json_safe(item.property(prop))
+        held = _held_in(value, locate.masked_contents(item))
+        if held is None:
+            return {"value": value}
+        how, mode = held
         if show_password:
-            log.info("qt-pilot: get %s %s: returning the content of a masked (%s) "
-                     "field because show_password was given", what, prop, mode)
-            return {"value": _json_safe(value), "revealed": mode}
-        log.info("qt-pilot: get %s %s: masked (%s field; show_password not given)",
-                 what, prop, mode)
-        return {"value": locate.mask(mode, len(value or "")),  # type: ignore[arg-type]
-                "masked": mode}
+            log.info("qt-pilot: get %s %s: returning a value that %s a masked (%s) "
+                     "field's content because show_password was given", what, prop, how, mode)
+            return {"value": value, "revealed": mode, "held": how}
+        log.info("qt-pilot: get %s %s: masked (it %s a %s field's content; "
+                 "show_password not given)", what, prop, how, mode)
+        chars = len(value) if isinstance(value, str) else None
+        return {"value": locate.mask_held(how, mode, chars), "masked": mode, "held": how}
 
     def get_context_property(self, path: str) -> dict:
         """Read 'Service.property' or 'rootProp' from QML context."""
@@ -962,8 +1003,7 @@ class Probe(QObject):
             if search.masked:
                 # Never compared, so never a match (nor a reason to keep
                 # waiting for --gone): say so.
-                seen += (f"; {search.masked} masked field(s) (password / no-echo) "
-                         f"not searched")
+                seen += f"; {search.masked} {MASKED_ITEMS} not searched"
                 extra["masked"] = search.masked
             return done, extra, seen
 
@@ -1102,6 +1142,25 @@ def _parse_key(key_str: str) -> tuple[int, Qt.KeyboardModifier, str]:
         return ord(key_part.upper()), modifiers, key_part
 
     return 0, modifiers, key_part
+
+
+def _held_in(value: Any, secrets: locate.Secrets) -> tuple[str, str] | None:
+    """Whether a JSON-safe value shows a masked field's content: a string as
+    ``locate.held_secret`` says; a list or dict "contains" it if any string
+    in it (key or value, at any depth) shows it."""
+    if isinstance(value, str):
+        return locate.held_secret(value, secrets)
+    if isinstance(value, dict):
+        parts = [*value.keys(), *value.values()]
+    elif isinstance(value, list):
+        parts = value
+    else:
+        return None
+    for part in parts:
+        found = _held_in(part, secrets)
+        if found is not None:
+            return "contains", found[1]
+    return None
 
 
 def _json_safe(val: Any) -> Any:

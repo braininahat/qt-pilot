@@ -10,7 +10,8 @@ ApplicationWindow {
     title: "qt-pilot test app"
 
     property string currentPage: "main"
-    // 0: the main fixtures (left/right columns); 1: the review fixtures page.
+    // 0: the main fixtures (left/right columns); 1: the review fixtures page;
+    // 2: items showing a masked field's content.
     property int fixture: 0
 
     // State the tests observe through `qt-pilot eval`.
@@ -45,6 +46,8 @@ ApplicationWindow {
     property string removed: ""
     property bool showKey: false        // keyField's echo mode: Normal when true
     property int savedKeyClicks: 0
+    property int tapWrapTaps: 0
+    property int cardWrapClicks: 0
 
     ListModel { id: rowModel }
 
@@ -94,6 +97,14 @@ ApplicationWindow {
         showKey = false
         savedKeyInput.text = "opensesame"
         savedKeyClicks = 0
+        loginWrap.text = ""
+        tapField.text = ""
+        disabledField.text = ""
+        cardField.text = ""
+        vaultPopup.close()
+        vaultField.text = ""
+        tapWrapTaps = 0
+        cardWrapClicks = 0
         reuseList.positionViewAtBeginning()
         hideOnScroll.contentY = 0
         hideOnScrollButton.visible = true
@@ -144,6 +155,23 @@ ApplicationWindow {
 
     function editEchoDisplayText() {
         return editEchoField.displayText
+    }
+
+    // Set masked fields the tests cannot fill by ref (on a hidden page,
+    // disabled, in a closed popup).
+    function setPassword(text) {
+        passwordField.text = text
+        return true
+    }
+
+    function lockWith(text) {
+        disabledField.text = text
+        return true
+    }
+
+    function setVaultKey(text) {
+        vaultField.text = text
+        return true
     }
 
     // GUI-thread responsiveness probe: a 5 ms timer that records the
@@ -685,6 +713,94 @@ ApplicationWindow {
                     onClicked: window.savedKeyClicks++
                 }
             }
+        }
+    }
+
+    // ---- Masked content shown elsewhere (fixture === 2) ----
+    // Items whose text is a masked field's content: through an alias (the
+    // LabeledTextField shape, a TapHandler wrapper, a disabled wrapper, a
+    // wrapper inside a clickable card) or a binding (a hidden page's
+    // password field, a closed popup's field inside a longer text).
+    Column {
+        id: wrapPage
+        x: 20
+        y: 20
+        width: 500
+        spacing: 8
+        visible: window.fixture === 2
+
+        LabeledTextField {
+            id: loginWrap
+            objectName: "loginWrap"
+            width: 360
+            label: "Login password"
+            placeholder: "Enter your password"
+            isPassword: true
+        }
+
+        Item {
+            objectName: "tapWrap"
+            property alias text: tapField.text
+            width: 360
+            height: 44
+            TapHandler { onTapped: window.tapWrapTaps++ }
+            TextField {
+                id: tapField
+                objectName: "tapField"
+                width: 300
+                placeholderText: "Tap password"
+                echoMode: TextInput.Password
+            }
+        }
+
+        ColumnLayout {
+            objectName: "disabledWrap"
+            property alias text: disabledField.text
+            enabled: false
+            width: 360
+            TextField {
+                id: disabledField
+                Layout.fillWidth: true
+                placeholderText: "Locked password"
+                echoMode: TextInput.Password
+            }
+        }
+
+        Rectangle {
+            width: 360
+            height: 80
+            color: "#eeeeee"
+            ColumnLayout {
+                objectName: "cardWrap"
+                property alias text: cardField.text
+                anchors.fill: parent
+                Label { text: "Card key" }
+                TextField {
+                    id: cardField
+                    objectName: "cardField"
+                    Layout.fillWidth: true
+                    placeholderText: "Key"
+                    echoMode: TextInput.Password
+                }
+            }
+            MouseArea {   // under the wrapper: the card's click target
+                anchors.fill: parent
+                z: -1
+                onClicked: window.cardWrapClicks++
+            }
+        }
+
+        Text { objectName: "mirrorText"; text: passwordField.text }
+        Text { objectName: "vaultText"; text: "Vault key: " + vaultField.text }
+    }
+
+    Popup {
+        id: vaultPopup
+        objectName: "vaultPopup"
+        contentItem: TextField {
+            id: vaultField
+            objectName: "vaultField"
+            echoMode: TextInput.Password
         }
     }
 
