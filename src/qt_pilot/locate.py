@@ -6,14 +6,17 @@ works on live ``QQuickItem`` wrappers. Nothing is platform specific.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Iterator
 
 from PySide6.QtCore import QMetaObject, QObject, QPointF, QRectF, Qt
-from PySide6.QtQml import QQmlEngine
+from PySide6.QtQml import QQmlContext, QQmlEngine, QQmlExpression
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtWidgets import QApplication
 from shiboken6 import getCppPointer, isValid
+
+log = logging.getLogger(__name__)
 
 # Qt Quick Controls types that accept user interaction (matched as a suffix of
 # the display class, so app-specific subclasses like "ThemedButton" count).
@@ -123,31 +126,98 @@ def is_text_input(item: QQuickItem) -> bool:
     return item.inherits("QQuickTextInput") or item.inherits("QQuickTextEdit")
 
 
-def is_masked(item: QQuickItem) -> bool:
-    """True when a single-line field shows something other than its text.
+# ----------------------------------------------------------------------------
+# Masked fields (TextInput.echoMode other than Normal)
+# ----------------------------------------------------------------------------
 
-    Password echo modes (and input masks) make ``displayText`` differ from
-    ``text``. (``echoMode`` itself cannot be read from Python: its enum type
-    has no PySide converter.)
+# QQuickTextInput::EchoMode values, by name.
+ECHO_MODES = {0: "Normal", 1: "NoEcho", 2: "Password", 3: "PasswordEchoOnEdit"}
+ECHO_UNREADABLE = "unreadable"   # treated as masked
+MASK_BULLETS = "••••"
+# Properties of a single-line field that hold its content, or show it (a
+# PasswordEchoOnEdit field's displayText while it is being edited).
+CONTENT_PROPS = frozenset({"text", "displayText", "selectedText", "preeditText"})
+# The "property" own_text() names for a masked field's stand-in text: it is
+# not the field's content, and text search never matches against it.
+MASKED_PROP = "text (masked)"
+
+
+def echo_mode(item: QQuickItem) -> str | None:
+    """Name of a single-line field's ``echoMode``; None for any other item.
+
+    ``item.property("echoMode")`` raises (PySide has no converter for the
+    enum type), so the mode is read by a QML expression scoped to the item,
+    in a fresh empty context so that no QML id or context property named
+    ``echoMode`` can stand in for the item's own property. If it still
+    cannot be read, the mode is ``ECHO_UNREADABLE`` — a masked field, so
+    nothing is shown — and a warning is logged.
     """
     if not item.inherits("QQuickTextInput"):
-        return False
-    return (item.property("displayText") or "") != (item.property("text") or "")
+        return None
+    ctx = None
+    node: QQuickItem | None = item
+    while ctx is None and node is not None:
+        ctx = QQmlEngine.contextForObject(node)
+        node = node.parentItem()
+    if ctx is None:
+        log.warning("qt-pilot: cannot read echoMode of a %s (no QML context); "
+                    "its text is masked", display_cls(item))
+        return ECHO_UNREADABLE
+    scope = QQmlContext(ctx)
+    expr = QQmlExpression(scope, item, "echoMode")
+    value, undefined = expr.evaluate()
+    error = expr.error().toString() if expr.hasError() else None
+    del expr, scope
+    mode = ECHO_MODES.get(value) if isinstance(value, int) and not undefined else None
+    if mode is None:
+        log.warning("qt-pilot: cannot read echoMode of a %s (%s); its text is masked",
+                    display_cls(item), error or f"got {value!r}")
+        return ECHO_UNREADABLE
+    return mode
+
+
+def is_masked_mode(mode: str | None) -> bool:
+    """Whether an ``echo_mode()`` result means the field's content is hidden
+    (Password, NoEcho, PasswordEchoOnEdit — or an unreadable echoMode)."""
+    return mode is not None and mode != "Normal"
+
+
+def mask(mode: str, chars: int) -> str:
+    """What is shown instead of a masked field's content: it says it is masked."""
+    what = "echoMode unreadable" if mode == ECHO_UNREADABLE else f"{mode} field"
+    return f"{MASK_BULLETS} (masked: {what}, {chars} char{'' if chars == 1 else 's'})"
 
 
 def _enum_value(val: object) -> int:
     return val.value if hasattr(val, "value") else int(val)  # type: ignore[arg-type]
 
 
-# A single-line field's on-screen text is its displayText (bullets for a
-# password), never its raw text.
+# A single-line field's on-screen text is its displayText (an input mask's
+# placeholders, say), never its raw text.
 _TEXT_INPUT_PROPS = ("displayText",) + tuple(
     p for p in TEXT_PROPS if p not in ("text", "displayText"))
+# A masked field without content shows its placeholder (and other labels).
+_MASKED_INPUT_PROPS = tuple(p for p in TEXT_PROPS if p not in CONTENT_PROPS)
 
 
 def own_text(item: QQuickItem) -> tuple[str | None, str | None]:
-    """First non-empty text-like property and its name."""
-    props = _TEXT_INPUT_PROPS if item.inherits("QQuickTextInput") else TEXT_PROPS
+    """First non-empty text-like property and its name.
+
+    A masked field (see ``echo_mode``) with content returns ``mask(...)`` —
+    never its content, nor its displayText (a PasswordEchoOnEdit field shows
+    its content while it is being edited) — under the name ``MASKED_PROP``.
+    """
+    if item.inherits("QQuickTextInput"):
+        mode = echo_mode(item)
+        if is_masked_mode(mode):
+            content = item.property("text") or ""
+            if content:
+                return mask(mode, len(content)), MASKED_PROP  # type: ignore[arg-type]
+            props: tuple[str, ...] = _MASKED_INPUT_PROPS
+        else:
+            props = _TEXT_INPUT_PROPS
+    else:
+        props = TEXT_PROPS
     for prop in props:
         try:
             val = item.property(prop)
@@ -222,7 +292,8 @@ def describe(item: QQuickItem) -> Desc:
     meant when it was issued):
 
     * Text inputs: their ``placeholderText`` — never the typed ``text``, so
-      filling a field does not invalidate its ref.
+      filling a field does not invalidate its ref. (Their display text is
+      what they show; a masked field's is ``mask(...)``, see ``own_text``.)
     * Value controls (ComboBox, SpinBox): no label — ``currentText`` /
       ``displayText`` are state, not identity.
     * Other items: their own text; for clickable items without one, the text
@@ -629,12 +700,15 @@ class TextSearch:
     non-clickable items that hold the text in a property (``title``,
     ``label``, ...) that neither they nor any descendant draw: the text is
     not on screen, so they are not candidates — they are reported so the
-    caller can say why they were skipped.
+    caller can say why they were skipped. ``masked`` counts masked fields
+    with content (see ``echo_mode``): their content is never compared with
+    the query, so the caller can say they were not searched.
     """
 
     matches: list[TextMatch]
     folded: int
     undrawn: list[TextMatch]
+    masked: int = 0
 
 
 # Items that draw their own text. A non-clickable item of any other class
@@ -661,7 +735,9 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
     "Visible" means effectively visible with a non-zero size — items scrolled
     out of a view still count (acting on one scrolls it into view). Exact
     match compares the stripped text; ``contains`` is a case-insensitive
-    substring match.
+    substring match. A masked field (password, no-echo) never matches on its
+    content: with content it is not compared at all (only counted, as
+    ``masked``); without, its placeholder is compared like any other field's.
 
     A clickable item matches on any text property (a Button's ``text``, a
     TextField's placeholder). A non-clickable item matches only if it draws
@@ -684,9 +760,13 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
     needle = query.strip()
     raw: list[TextMatch] = []
     containers: list[TextMatch] = []
+    masked = 0
     for item in _walk_shown(root):
         text, prop = own_text(item)
         if text is None:
+            continue
+        if prop == MASKED_PROP:
+            masked += 1
             continue
         hit = (needle.lower() in text.lower()) if contains else (text == needle)
         if not hit:
@@ -719,4 +799,4 @@ def find_text(root: QQuickItem, query: str, contains: bool) -> TextSearch:
             continue
         kept.append(m)
     kept.sort(key=lambda m: (round(m.rect.y()), round(m.rect.x())))
-    return TextSearch(matches=kept, folded=folded, undrawn=undrawn)
+    return TextSearch(matches=kept, folded=folded, undrawn=undrawn, masked=masked)

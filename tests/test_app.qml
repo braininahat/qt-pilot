@@ -43,6 +43,8 @@ ApplicationWindow {
     property int underneathClicks: 0
     property int lastOpened: -1
     property string removed: ""
+    property bool showKey: false        // keyField's echo mode: Normal when true
+    property int savedKeyClicks: 0
 
     ListModel { id: rowModel }
 
@@ -86,6 +88,12 @@ ApplicationWindow {
         rowModel.append({"name": "B"})
         rowModel.append({"name": "C"})
         removed = ""
+        noEchoField.text = ""
+        editEchoField.text = ""
+        keyField.text = ""
+        showKey = false
+        savedKeyInput.text = "opensesame"
+        savedKeyClicks = 0
         reuseList.positionViewAtBeginning()
         hideOnScroll.contentY = 0
         hideOnScrollButton.visible = true
@@ -127,6 +135,15 @@ ApplicationWindow {
 
     function patientListY() {
         return patientList.contentY
+    }
+
+    // What the masked fields hold and show (`eval` is never masked).
+    function passwordText() {
+        return passwordField.text
+    }
+
+    function editEchoDisplayText() {
+        return editEchoField.displayText
     }
 
     // GUI-thread responsiveness probe: a 5 ms timer that records the
@@ -621,6 +638,51 @@ ApplicationWindow {
                         text: "Remove " + name
                         onClicked: window.removed = name
                     }
+                }
+            }
+
+            // Masked fields: the other echo modes that hide a field's
+            // content, a field whose echo mode flips, and a clickable row
+            // holding a password input (its composite label includes it).
+            TextField {
+                id: noEchoField
+                objectName: "noEchoField"
+                width: 300
+                placeholderText: "PIN"
+                echoMode: TextInput.NoEcho
+            }
+            TextField {
+                id: editEchoField
+                objectName: "editEchoField"
+                width: 300
+                placeholderText: "Passphrase"
+                echoMode: TextInput.PasswordEchoOnEdit
+                maximumLength: 8
+            }
+            TextField {
+                id: keyField
+                objectName: "keyField"
+                width: 300
+                placeholderText: "Network key"
+                echoMode: window.showKey ? TextInput.Normal : TextInput.Password
+            }
+            Rectangle {
+                width: 300
+                height: 30
+                color: "#f4f4f4"
+                Row {
+                    spacing: 8
+                    Text { text: "Saved key" }
+                    TextInput {
+                        id: savedKeyInput
+                        width: 120
+                        height: 20
+                        echoMode: TextInput.Password
+                    }
+                }
+                MouseArea {   // on top: the whole row is one click target
+                    anchors.fill: parent
+                    onClicked: window.savedKeyClicks++
                 }
             }
         }

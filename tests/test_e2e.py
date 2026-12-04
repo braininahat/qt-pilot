@@ -560,8 +560,8 @@ class TestInteractiveSnapshot:
         assert app.cli("fill", password, "hunter2").returncode == 0
         full = snapshot(app)
         assert "hunter2" not in full
-        assert app.cli("get", password, "text").stdout.strip() == "hunter2"
         assert ref_for(full, "Username", cls="TextField")
+        # (Masking is covered in detail by TestMaskedFields.)
 
     def test_snapshot_reports_no_read_errors(self, app: App):
         resp = app.rpc("snapshot")
@@ -696,6 +696,162 @@ class TestWait:
         named = app.cli("wait", "@signInButton", "--timeout", "1000")
         assert named.returncode == 0, named.stderr
         assert named.stdout.startswith("ok (")
+
+
+# ---------------------------------------------------------------------------
+# 7. Masked fields: echoMode Password / NoEcho / PasswordEchoOnEdit
+# ---------------------------------------------------------------------------
+
+def masked(mode: str, chars: int) -> str:
+    return f"•••• (masked: {mode} field, {chars} chars)"
+
+
+class TestMaskedFields:
+    def test_password_content_is_masked_everywhere_it_would_be_echoed(self, app: App, tmp_path):
+        mark = len(app.log())
+        password = ref_for(snapshot(app, "-i"), "Password", cls="TextField")
+        fill = app.cli("fill", password, "hunter2")
+        assert fill.returncode == 0, fill.stderr
+        assert "(masked Password field, now 7 chars) (field content verified)" in fill.stdout
+        typed = app.cli("type", password, "!")
+        assert typed.returncode == 0, typed.stderr
+        assert "(masked Password field, now 8 chars)" in typed.stdout
+        for tree in (snapshot(app), snapshot(app, "-i")):
+            assert "hunter2" not in tree
+            assert f'{password} [TextField] "{masked("Password", 8)}"' in tree, tree
+        shot = app.cli("screenshot", str(tmp_path / "shot.png"), "--annotate")
+        assert shot.returncode == 0, shot.stderr
+        assert "hunter2" not in shot.stdout
+        assert masked("Password", 8) in shot.stdout
+        for proc in (fill, typed):
+            assert "hunter2" not in proc.stdout + proc.stderr
+        assert "hunter2" not in app.log()[mark:]
+        assert app.eval("passwordText()") == "hunter2!"   # eval is never masked
+
+    def test_get_masks_a_password_unless_show_password_is_given(self, app: App):
+        mark = len(app.log())
+        password = ref_for(snapshot(app, "-i"), "Password", cls="TextField")
+        assert app.cli("fill", password, "hunter2").returncode == 0
+        for prop in ("text", "displayText"):
+            got = app.cli("get", password, prop)
+            assert got.returncode == 0, got.stderr
+            assert got.stdout == masked("Password", 7) + "\n"
+            assert (f"note: {password} is a masked (Password) field: its {prop} is not "
+                    f"printed; pass --show-password to print it") in got.stderr
+        resp = app.rpc("get", ref=password, prop="text")
+        assert resp["result"] == {"value": masked("Password", 7), "masked": "Password"}
+        shown = app.cli("get", password, "text", "--show-password")
+        assert shown.returncode == 0, shown.stderr
+        assert shown.stdout == "hunter2\n"
+        assert "printed in the clear because --show-password was given" in shown.stderr
+        assert app.rpc("get", ref=password, prop="text", show_password=True)["result"] == {
+            "value": "hunter2", "revealed": "Password"}
+        # Not content: read as is, with or without the flag.
+        holder = app.cli("get", password, "placeholderText")
+        assert holder.stdout == "Password\n" and holder.stderr == ""
+        user = ref_for(snapshot(app, "-i"), "Username")
+        assert app.cli("fill", user, "admin").returncode == 0
+        plain = app.cli("get", user, "text", "--show-password")
+        assert plain.stdout == "admin\n"
+        assert "note: --show-password changed nothing" in plain.stderr
+        log = app.log()[mark:]
+        assert "masked (Password field; show_password not given)" in log
+        assert "field because show_password was given" in log    # the reveal is logged...
+        assert "hunter2" not in log                              # ...but never the value
+
+    def test_password_echo_on_edit_is_masked_while_it_shows_its_content(self, app: App):
+        # While it is being edited, a PasswordEchoOnEdit field draws its
+        # content in the clear (displayText == text): reading what it shows
+        # would print the password.
+        mark = len(app.log())
+        app.eval("fixture = 1")
+        tree = snapshot(app, "-i")
+        field = ref_for(tree, "Passphrase", cls="TextField")
+        fill = app.cli("fill", field, "hunter2")
+        assert fill.returncode == 0, fill.stderr
+        assert "(masked PasswordEchoOnEdit field, now 7 chars)" in fill.stdout
+        assert app.eval("editEchoDisplayText()") == "hunter2"   # the fixture shows it
+        tree = snapshot(app)
+        assert "hunter2" not in tree
+        assert f'"{masked("PasswordEchoOnEdit", 7)}"' in line_for(tree, field)
+        got = app.cli("get", field, "displayText")
+        assert got.stdout == masked("PasswordEchoOnEdit", 7) + "\n"
+        named = app.cli("get", "@editEchoField", "text")   # by objectName
+        assert named.stdout == masked("PasswordEchoOnEdit", 7) + "\n"
+        # A fill that the field cannot hold reports lengths, never text.
+        over = app.cli("fill", field, "hunter2-extra")
+        assert over.returncode == 1, over.stdout
+        assert ("it holds 8 characters, expected 13 (masked PasswordEchoOnEdit field)"
+                in over.stderr), over.stderr
+        assert "hunter2" not in over.stdout + over.stderr
+        assert "hunter2" not in app.log()[mark:]
+
+    def test_no_echo_field_says_it_holds_masked_content(self, app: App):
+        # A NoEcho field shows nothing; the snapshot used to show its
+        # placeholder, as if it were empty.
+        app.eval("fixture = 1")
+        field = ref_for(snapshot(app, "-i"), "PIN", cls="TextField")
+        assert app.cli("fill", field, "4321").returncode == 0
+        tree = snapshot(app, "-i")
+        assert f'{field} [TextField] "{masked("NoEcho", 4)}"' in tree, tree
+        assert "4321" not in tree
+
+    def test_text_targeting_never_matches_masked_content(self, app: App):
+        mark = len(app.log())
+        app.eval("fixture = 1")
+        field = ref_for(snapshot(app, "-i"), "Passphrase", cls="TextField")
+        assert app.cli("fill", field, "hunter2").returncode == 0
+        for args in (("click", "--text", "hunter2"), ("click", "--text", "hunt", "--contains"),
+                     ("scroll-to", "--text", "hunter2")):
+            proc = app.cli(*args)
+            assert proc.returncode == 1, (args, proc.stdout)
+            assert "no visible item" in proc.stderr, (args, proc.stderr)
+            assert ("masked field(s) (password / no-echo) were not searched"
+                    in proc.stderr), (args, proc.stderr)
+            assert "[TextField]" not in proc.stderr, (args, proc.stderr)
+        resp = app.rpc("click", text="hunter2")
+        assert resp["error"]["data"]["kind"] == "no_match"
+        waited = app.cli("wait", "--text", "hunter2", "--timeout", "200ms")
+        assert waited.returncode == 1
+        assert "masked field(s) (password / no-echo) not searched" in waited.stderr
+        gone = app.cli("wait", "--text", "hunter2", "--gone", "--timeout", "200ms")
+        assert gone.returncode == 0, gone.stderr
+        assert "were not searched" in gone.stderr
+        # A match elsewhere still says the masked fields were not searched.
+        other = app.cli("click", "--text", "Remove A")
+        assert other.returncode == 0, other.stderr
+        assert "note: 2 masked field(s) (password / no-echo) were not searched" in other.stderr
+        # An empty masked field matches on its placeholder, like any field.
+        pin = app.cli("click", "--text", "PIN")
+        assert pin.returncode == 0, pin.stderr
+        assert '[TextField] "PIN" (text match 1 of 1)' in pin.stdout
+        # Logged too. (The queries above are echoed in the probe's log of
+        # the failed requests: they are the caller's text, not the field's.)
+        assert "text target: 2 masked field(s) (password / no-echo) not searched" in app.log()[mark:]
+
+    def test_echo_mode_is_read_live(self, app: App):
+        app.eval("fixture = 1")
+        app.eval("showKey = true")
+        key = ref_for(snapshot(app, "-i"), "Network key", cls="TextField")
+        assert app.cli("fill", key, "abc123").returncode == 0
+        assert '[TextField] "abc123"' in snapshot(app, "-i")
+        assert app.cli("get", key, "text").stdout == "abc123\n"
+        app.eval("showKey = false")
+        tree = snapshot(app, "-i")
+        assert "abc123" not in tree
+        assert f'"{masked("Password", 6)}"' in line_for(tree, key)
+        assert app.cli("get", key, "text").stdout == masked("Password", 6) + "\n"
+
+    def test_masked_input_inside_a_clickable_row_is_masked_in_its_label(self, app: App):
+        app.eval("fixture = 1")
+        tree = snapshot(app, "-i")
+        assert "opensesame" not in tree
+        row = ref_for(tree, f'Saved key | {masked("Password", 10)}', cls="MouseArea")
+        assert ref_for(tree, masked("Password", 10), cls="TextInput")
+        proc = app.cli("click", row)
+        assert proc.returncode == 0, proc.stderr
+        assert "opensesame" not in proc.stdout + proc.stderr
+        assert app.eval("savedKeyClicks") == 1
 
 
 # ---------------------------------------------------------------------------

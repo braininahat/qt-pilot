@@ -197,11 +197,21 @@ def _describe(verb: str, r: dict) -> str:
         line += f" after scrolling {s['flickable']} {s['axis']} {s['from']:g}->{s['to']:g}"
     if "received_by" in r:
         line += " -> " + _receiver_text(r["received_by"])
+    masked = r.get("masked")
+    if masked:
+        line += f" (masked {masked['echo_mode']} field, now {masked['chars']} chars)"
     if match and match.get("undrawn"):
         print(f"note: {match['undrawn']} non-clickable item(s) hold this text in a "
               f"property they do not draw (e.g. a page title) and were not considered",
               file=sys.stderr)
+    if match and match.get("masked"):
+        _masked_note(match["masked"])
     return line
+
+
+def _masked_note(count: int) -> None:
+    print(f"note: {count} masked field(s) (password / no-echo) were not searched: "
+          f"text matching never reads a masked field's content", file=sys.stderr)
 
 
 # -- Subcommands ----------------------------------------------------------
@@ -296,9 +306,21 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
 
 def cmd_get(args: argparse.Namespace) -> None:
-    result = _call(args, "get", ref=args.ref, prop=args.prop)
+    params: dict[str, Any] = {"ref": args.ref, "prop": args.prop}
+    if args.show_password:
+        params["show_password"] = True
+    result = _call(args, "get", **params)
     val = result.get("value")
     print(val if val is not None else "(null)")
+    if result.get("masked"):
+        print(f"note: {args.ref} is a masked ({result['masked']}) field: its {args.prop} "
+              f"is not printed; pass --show-password to print it", file=sys.stderr)
+    elif result.get("revealed"):
+        print(f"note: {args.ref} is a masked ({result['revealed']}) field: its {args.prop} "
+              f"is printed in the clear because --show-password was given", file=sys.stderr)
+    elif args.show_password:
+        print(f"note: --show-password changed nothing: {args.prop} of {args.ref} is "
+              f"not a masked field's content", file=sys.stderr)
     if result.get("stale"):
         print(f"note: {result.get('ref_was', args.ref)} no longer matches its snapshot "
               f"({'; '.join(result['stale'])}); the value is read from the item as it "
@@ -351,6 +373,8 @@ def cmd_wait(args: argparse.Namespace) -> None:
         else:
             line += f': {result.get("matches")} visible match(es) for "{args.text}"'
     print(line)
+    if result.get("masked"):
+        _masked_note(result["masked"])
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -468,6 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("get", help="read a property from a ref'd element")
     p.add_argument("ref", help="element ref (e.g., @e1)")
     p.add_argument("prop", help="property name")
+    p.add_argument("--show-password", action="store_true",
+                   help="print a masked field's content (text, displayText, "
+                        "selectedText, preeditText of a TextField/TextInput whose "
+                        "echoMode is Password, NoEcho or PasswordEchoOnEdit) in the "
+                        "clear; without it, that content is printed masked")
     p.set_defaults(func=cmd_get)
 
     # get-context

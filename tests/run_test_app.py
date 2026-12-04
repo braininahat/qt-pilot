@@ -1,5 +1,11 @@
-"""Minimal PySide6/QML test app for qt-pilot end-to-end testing."""
+"""Minimal PySide6/QML test app for qt-pilot end-to-end testing.
 
+The probe's log (INFO and up) goes to stderr, which the tests capture as the
+app log, so they can check what the probe logs (and that it never logs a
+masked field's content).
+"""
+
+import logging
 import sys
 from pathlib import Path
 
@@ -11,6 +17,7 @@ from qt_pilot import install
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     app = QApplication(sys.argv)
     engine = QQmlApplicationEngine()
 
