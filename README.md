@@ -312,7 +312,8 @@ add `"masked": {"echo_mode", "chars"}`. A text target's `match` is `{"index",
 "of", "folded", "undrawn", "masked"}`, `masked` counting the masked items whose
 text was not searched (masked fields with content, and items whose text shows
 such a field's content); a `wait` for text adds `"masked"` when it is not 0.
-`get` (`ref`, `prop`, optional `show_password`) returns `{"value"}`, plus
+`get` (`ref`, `prop`, optional `show_password`, which must be `true` or `false`:
+anything else is an error, never a reveal) returns `{"value"}`, plus
 `"masked": "<echo mode>"` when the value is a stand-in or `"revealed": "<echo
 mode>"` when `show_password` returned the real value — with `"held": "equals"
 | "contains"` when that value is another item's property showing a masked

@@ -760,6 +760,7 @@ ApplicationWindow {
             width: 360
             TextField {
                 id: disabledField
+                objectName: "lockedField"
                 Layout.fillWidth: true
                 placeholderText: "Locked password"
                 echoMode: TextInput.Password

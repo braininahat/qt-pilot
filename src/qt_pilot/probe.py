@@ -886,8 +886,12 @@ class Probe(QObject):
         Any other property of any item whose value shows a masked field's
         content (a wrapper's ``text`` aliasing the field's; see
         ``locate.held_secret``) is treated the same way, with ``"held"``
-        ("equals" / "contains") added.
+        ("equals" / "contains") added. ``show_password`` must be a real
+        boolean: anything else is refused, never taken as a request to reveal.
         """
+        if not isinstance(show_password, bool):
+            raise ValueError(f"show_password must be true or false, got "
+                             f"{type(show_password).__name__} {show_password!r}")
         entry = self._registry.resolve(ref) if isinstance(ref, str) else None
         if entry is None:
             target = self._resolve_ref(ref, require_shown=False)
@@ -908,7 +912,7 @@ class Probe(QObject):
         mode = locate.echo_mode(item) if prop in locate.CONTENT_PROPS else None
         if locate.is_masked_mode(mode):
             value = item.property(prop)
-            if show_password:
+            if show_password is True:
                 log.info("qt-pilot: get %s %s: returning the content of a masked (%s) "
                          "field because show_password was given", what, prop, mode)
                 return {"value": _json_safe(value), "revealed": mode}
@@ -921,7 +925,7 @@ class Probe(QObject):
         if held is None:
             return {"value": value}
         how, mode = held
-        if show_password:
+        if show_password is True:
             log.info("qt-pilot: get %s %s: returning a value that %s a masked (%s) "
                      "field's content because show_password was given", what, prop, how, mode)
             return {"value": value, "revealed": mode, "held": how}

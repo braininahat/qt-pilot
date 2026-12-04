@@ -976,6 +976,21 @@ class TestMaskedContentShownElsewhere:
         assert got.stdout == vault + "\n"
         assert "contains a masked (Password) field's content" in got.stderr
 
+    def test_show_password_must_be_a_real_boolean(self, app: App):
+        # Over raw JSON-RPC, "false" (a non-empty string) used to reveal.
+        app.eval("fixture = 2")
+        app.eval("lockWith('tiger99')")
+        for ref in ("@disabledWrap", "@lockedField"):   # a wrapper, the field itself
+            for bad in ("false", "true", 0, 1, None):
+                resp = app.rpc("get", ref=ref, prop="text", show_password=bad)
+                assert resp["error"]["data"]["kind"] == "ValueError", resp
+                assert "show_password must be true or false" in resp["error"]["message"]
+                assert "tiger99" not in json.dumps(resp)
+            assert "masked" in app.rpc("get", ref=ref, prop="text",
+                                       show_password=False)["result"]
+        shown = app.rpc("get", ref="@disabledWrap", prop="text", show_password=True)
+        assert shown["result"] == {"value": "tiger99", "revealed": "Password", "held": "equals"}
+
 
 # ---------------------------------------------------------------------------
 # Protocol compatibility
