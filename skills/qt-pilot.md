@@ -51,6 +51,7 @@ Output: `filled @e1 [TextField] "Username" at (280,109) (field content verified)
 # Step 3: Fill password
 qt-pilot fill @e2 "password"
 ```
+Output: `filled @e2 [TextField] "Password" at (280,157) (masked Password field, now 8 chars) (field content verified)` — a password field's content is never printed.
 
 ```bash
 # Step 4: Click sign in (by ref, or by its text)
@@ -85,7 +86,8 @@ Output format:
 
 - `-i` lists controls (buttons, `ItemDelegate`s, checkboxes, text fields, combo boxes, sliders, ...) **and** anything clickable through a `MouseArea` or `TapHandler` — e.g. list/card delegates. Items without their own text are labelled by the text inside them (`" | "`-joined, at most 8 parts then `...`).
 - `[offscreen]` = no part visible right now (scrolled away, clipped, or outside the window); `[clipped]` = partly visible. You can still click them: qt-pilot scrolls them into view first (see below).
-- `[disabled]`, `[checked]`, `[focused]` flag state. Password fields show bullets.
+- `[disabled]`, `[checked]`, `[focused]` flag state.
+- A password field (`echoMode` `Password`, `NoEcho` or `PasswordEchoOnEdit`) never shows its content: `@e2 [TextField] "•••• (masked: Password field, 7 chars)"`. An empty one shows its placeholder. The same stand-in appears in action output, labels, the screenshot legend and errors.
 
 ### Screenshot
 
@@ -121,7 +123,7 @@ What `click` guarantees:
 - **Delivered to the target.** qt-pilot works out which item would receive the press (the way Qt delivers it: topmost first, `Text`/`Label` let it through). If another item would get it — an overlay, a non-modal popup or tooltip, a scroll bar — the click is refused: `would go to @e38 [MouseArea], which covers it`. When the target is a non-clickable label (`--text` on a list row's `Label`), the receiver is reported instead: `-> received by @e19 [MouseArea] "Grace Hopper"`; if nothing there handles clicks, it fails.
 - **Refused, not faked.** If the target cannot be made visible (outside the window with nothing to scroll, or clipped by a non-scrolling parent), is disabled, is behind an open modal popup, or was hidden/destroyed/relabelled by the app while it was being scrolled into view, the command exits 1 and nothing is clicked. Coordinates outside the window are refused too; coordinates inside it are clicked and the receiver is named.
 
-**Click by text** (`--text`) matches text exactly (stripped). It reaches non-interactive labels too — e.g. a `Label` in a patient list whose row has a `MouseArea`; the click goes to whatever handles clicks there. 0 matches → error with near misses; several → error listing `--nth 1 ... --nth N` with positions and refs. Prefer `--text` when the label is unique: it does not depend on a ref being fresh. A Button and the label inside it count as one match. A non-clickable container (`Page`, section card) whose `title` holds the text never matches itself — the label that draws the title does; a title nothing draws is not visible text and does not match (the error says so).
+**Click by text** (`--text`) matches text exactly (stripped). It reaches non-interactive labels too — e.g. a `Label` in a patient list whose row has a `MouseArea`; the click goes to whatever handles clicks there. 0 matches → error with near misses; several → error listing `--nth 1 ... --nth N` with positions and refs. Prefer `--text` when the label is unique: it does not depend on a ref being fresh. A Button and the label inside it count as one match. A non-clickable container (`Page`, section card) whose `title` holds the text never matches itself — the label that draws the title does; a title nothing draws is not visible text and does not match (the error says so). A password field's content is never matched (the error, or a `note:`, says how many such fields were not searched): target the field by `@ref`.
 
 ### QML Expression Evaluation
 
@@ -144,6 +146,8 @@ qt-pilot get-context window.currentPage
 ```
 
 `get` is a read, not an action: it also works on a ref that went stale but whose item still exists (e.g. click a toggle, then `get @e7 text` to read its new label). It prints the value and a `note:` on stderr saying why the ref no longer matches its snapshot. Only a destroyed item is an error.
+
+`get @e2 text` on a password field prints the masked stand-in (`•••• (masked: Password field, 7 chars)`) and a `note:`. To check what was typed, the length usually suffices (`fill` already verifies the content). Only if you really need the content: `qt-pilot get @e2 text --show-password` prints it in the clear (and the app logs that it was revealed) — do not use it on a real password, and never repeat a revealed password in your output. `eval` is not masked.
 
 ### Wait
 

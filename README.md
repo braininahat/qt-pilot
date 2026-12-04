@@ -74,7 +74,7 @@ nested); `wait` never blocks the GUI thread (see Waiting).
 | `press Key [--ref @ref]` | Press key (e.g., `Enter`, `Tab`, `Ctrl+A`) |
 | `scroll direction [amount]` | Wheel-scroll at the window centre |
 | `eval "expression"` | Evaluate QML/JS on root object |
-| `get @ref prop` | Read property from element (also through a stale-but-alive ref: the value is printed, a `note:` on stderr says why the ref no longer matches) |
+| `get @ref prop [--show-password]` | Read property from element (also through a stale-but-alive ref: the value is printed, a `note:` on stderr says why the ref no longer matches). A password field's content is printed masked unless `--show-password` is given (see Masked fields) |
 | `get-context Path.prop` | Read context property (service) |
 | `wait @ref \| ms \| --text T [--gone] [--timeout D]` | Wait for an element, visible text (or its disappearance), or a duration |
 | `status` | Connection and window info |
@@ -193,7 +193,46 @@ bars, and classes ending in those names), plus any item that accepts clicks
 through a `MouseArea` (left button accepted) or an enabled `TapHandler`. Items
 without text of their own are labelled by their descendants' text joined with
 `" | "` (a `MouseArea` that fills its parent uses the parent's text); at most 8
-parts, then `...`. Password fields show their bullets, never their text.
+parts, then `...`. A password field's content is never shown (see below).
+
+### Masked fields
+
+A `TextField` / `TextInput` whose `echoMode` is not `Normal` — `Password`,
+`NoEcho`, `PasswordEchoOnEdit` — is a masked field. Its content (`text`, and
+`displayText`, which a `PasswordEchoOnEdit` field shows in the clear while it
+is being edited) is never printed or logged unless you ask for it with
+`get --show-password`; wherever qt-pilot would show it, it shows a stand-in
+that says it is masked and how long the content is:
+
+```
+@e2 [TextField] "•••• (masked: Password field, 7 chars)" (20,108 360x40)
+filled @e2 [TextField] "Password" at (200,128) (masked Password field, now 7 chars) (field content verified)
+```
+
+- Everywhere: snapshots, the annotated screenshot legend, what an action says
+  it acted on, composite labels of a clickable row that holds the field,
+  `wait` output, and errors (a `fill` the field does not take reports
+  lengths, not text). An empty masked field shows its placeholder, like any
+  field.
+- Text matching (`--text`, `wait --text`) never compares a masked field's
+  content: it cannot be clicked, waited for or confirmed by guessing its
+  text. When masked fields with content were skipped, the no-match error,
+  the `wait` timeout and a `note:` on stderr say how many; target such a
+  field by `@ref`.
+- `get @ref text` (also `displayText`, `selectedText`, `preeditText`) prints
+  the stand-in, with a `note:` on stderr. `--show-password` prints the real
+  content instead; the note then says it was printed in the clear, and the
+  probe logs that it was revealed (never the value). On anything else the
+  flag changes nothing, and a note says so.
+- The echo mode is read each time (a "show password" toggle that switches a
+  field to `Normal` shows its text from then on). If it cannot be read, the
+  field is treated as masked (`masked: echoMode unreadable`) and a warning
+  is logged.
+- `eval` is not masked: it prints whatever the expression returns.
+  `TextArea` / `TextEdit` have no echo mode and are never masked.
+- A screenshot is the window's pixels and is not altered: a `Password` field
+  shows its bullets there, but a `PasswordEchoOnEdit` field that is being
+  edited shows its content, as it does on screen.
 
 ### Waiting
 
@@ -240,7 +279,13 @@ Methods: `snapshot`, `screenshot`, `click` (`ref` | `text` [+ `nth`, `contains`]
 target: `{"ok": true, "ref", "cls", "label", "x", "y", "visible_rect",
 "clipped", "scrolled": [{"flickable", "axis", "from", "to"}], "match",
 "received_by"}` (`received_by` — `{"ref", "cls", "label"}` — only when an item
-other than the target takes the click). `get` returns `{"value"}`, plus
+other than the target takes the click); `fill` / `type_text` on a masked field
+add `"masked": {"echo_mode", "chars"}`. A text target's `match` is `{"index",
+"of", "folded", "undrawn", "masked"}`, `masked` counting the masked fields
+whose content was not searched; a `wait` for text adds `"masked"` when it is
+not 0. `get` (`ref`, `prop`, optional `show_password`) returns `{"value"}`,
+plus `"masked": "<echo mode>"` when the value is a masked field's stand-in or
+`"revealed": "<echo mode>"` when `show_password` returned its content, and
 `"stale": [reasons]` and `"ref_was"` when the ref no longer matches its snapshot
 (only a destroyed item is an error). Errors carry
 `{"code": -32000, "message", "data": {"kind"}}` where `kind` is one of
